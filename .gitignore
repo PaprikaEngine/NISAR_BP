@@ -1,5 +1,21 @@
+# Secrets
 .env
+
+# Build output
 /target/
-.claude/worktrees/
+
+# NISAR products and other large data (kept out of git; see README)
 /data/*
 !/data/.gitkeep
+
+# Claude Code
+.claude/worktrees/
+.claude/settings.local.json
+
+# OS and editor files
+.DS_Store
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
