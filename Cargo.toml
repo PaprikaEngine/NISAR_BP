@@ -5,3 +5,9 @@ edition = "2024"
 
 [dependencies]
 ash = "0.38"
+num-complex = "0.4"
+rayon = "1"
+
+# The reference processor is unusably slow unoptimised; tests inherit this.
+[profile.dev]
+opt-level = 3
