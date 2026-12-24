@@ -10,13 +10,18 @@ use nisar_bp::{
     },
     bp_cpu,
     bp_vulkan::{Precision, VulkanBackprojector, VulkanConfig},
-    data::RangeAxis,
+    data::{RangeAxis, RangeCompressedData},
     geometry::Vec3,
     grid::GroundGrid,
     interp::SincInterpolator,
     params::RadarParams,
+    rangecomp::{
+        Chirp, ChirpDirection, DEFAULT_PULSE_DURATION, ReceiveWindow, SpectralWindow, compress,
+        compress_equalised,
+    },
+    raw_sim::{RawSimConfig, simulate_raw},
     scene::Scene,
-    sim::{PointTarget, RangeWindow, SimConfig, simulate},
+    sim::{AzimuthPattern, PointTarget, RangeWindow, SimConfig, simulate},
     vulkan::{DeviceSelector, list_devices},
 };
 
@@ -28,7 +33,9 @@ usage: nisar-bp [devices]
 common options:
   --trajectory line|orbit     platform path (default: line)
   --bandwidth <MHz>           range bandwidth (default: 20)
-  --window rect|hamming|hann  range spectrum weighting (default: rect)
+  --window rect|hamming|hann  range spectrum weighting (default: rect); with
+                              --input raw it is applied by range compression,
+                              and the default is none: the plain matched filter
   --pulses <n>                pulses (default: full aperture, at least 100;
                               bench: 1024)
   --taps <n>                  interpolation kernel length, 4 to 64, even
@@ -37,6 +44,18 @@ common options:
   --device <index|name>       Vulkan device, by number in the device list or part
                               of the name (default: discrete, integrated, CPU)
   --precision f32|f64         of the Vulkan shader (default: f32; f64 is a check)
+
+simulate options:
+  --input compressed|raw      simulate range-compressed pulses (default), or raw
+                              chirp echoes that are then range compressed
+  --pulse-duration <us>       1 to 100 (default: 25), at least 20 over the
+                              bandwidth in MHz; needs --input raw
+  --chirp up|down             sense of the frequency sweep (default: up); needs
+                              --input raw
+  --equalise                  takes no value; divide the chirp spectrum out, for
+                              a response close to that of the window (which
+                              defaults to rect then); no longer the matched
+                              filter; needs --input raw
 
 bench options:
   --grid <n>                  n x n pixels (default: 512)
@@ -67,10 +86,20 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
 }
 
+/// Least time-bandwidth product of a simulated chirp.
+const MIN_TIME_BANDWIDTH: f64 = 20.0;
+
 struct Options {
     orbit: bool,
     bandwidth: f64,
-    window: (&'static str, RangeWindow),
+    /// `None` is no weighting, for range compression only.
+    window: Option<RangeWindow>,
+    window_name: &'static str,
+    /// Simulate raw echoes and range compress them.
+    raw: bool,
+    chirp_duration: f64,
+    chirp_direction: ChirpDirection,
+    equalise: bool,
     pulses: Option<usize>,
     interpolator: SincInterpolator,
     vulkan: bool,
@@ -83,7 +112,12 @@ fn parse(mut args: &[&str], bench: bool) -> Result<Options, String> {
     let mut options = Options {
         orbit: false,
         bandwidth: 20e6,
-        window: ("rect", RangeWindow::Rectangular),
+        window: Some(RangeWindow::Rectangular),
+        window_name: "rect",
+        raw: false,
+        chirp_duration: DEFAULT_PULSE_DURATION,
+        chirp_direction: ChirpDirection::Up,
+        equalise: false,
         pulses: bench.then_some(1024),
         interpolator: SincInterpolator::default(),
         vulkan: bench,
@@ -92,7 +126,15 @@ fn parse(mut args: &[&str], bench: bool) -> Result<Options, String> {
         spacing: 5.0,
     };
     let mut vulkan_option = None;
+    let mut raw_option = None;
+    let mut window_given = false;
     while let [name, rest @ ..] = args {
+        if *name == "--equalise" && !bench {
+            raw_option = Some(*name);
+            options.equalise = true;
+            args = rest;
+            continue;
+        }
         let [value, rest @ ..] = rest else {
             return Err(format!("{name} needs a value"));
         };
@@ -114,10 +156,35 @@ fn parse(mut args: &[&str], bench: bool) -> Result<Options, String> {
                 options.bandwidth = mhz * 1e6;
             }
             "--window" => {
-                options.window = match *value {
-                    "rect" => ("rect", RangeWindow::Rectangular),
-                    "hamming" => ("hamming", RangeWindow::RaisedCosine { alpha: 0.54 }),
-                    "hann" => ("hann", RangeWindow::RaisedCosine { alpha: 0.5 }),
+                window_given = true;
+                (options.window_name, options.window) = match *value {
+                    "none" if !bench => ("none", None),
+                    "rect" => ("rect", Some(RangeWindow::Rectangular)),
+                    "hamming" => ("hamming", Some(RangeWindow::RaisedCosine { alpha: 0.54 })),
+                    "hann" => ("hann", Some(RangeWindow::RaisedCosine { alpha: 0.5 })),
+                    _ => return Err(invalid()),
+                }
+            }
+            "--input" if !bench => {
+                options.raw = match *value {
+                    "compressed" => false,
+                    "raw" => true,
+                    _ => return Err(invalid()),
+                }
+            }
+            "--pulse-duration" if !bench => {
+                raw_option = Some(*name);
+                let us: f64 = value.parse().map_err(|_| invalid())?;
+                if !(1.0..=100.0).contains(&us) {
+                    return Err(format!("{}: expected 1 to 100 us", invalid()));
+                }
+                options.chirp_duration = us * 1e-6;
+            }
+            "--chirp" if !bench => {
+                raw_option = Some(*name);
+                options.chirp_direction = match *value {
+                    "up" => ChirpDirection::Up,
+                    "down" => ChirpDirection::Down,
                     _ => return Err(invalid()),
                 }
             }
@@ -177,6 +244,26 @@ fn parse(mut args: &[&str], bench: bool) -> Result<Options, String> {
     if let (Some(name), false) = (vulkan_option, options.vulkan) {
         return Err(format!("{name} needs --backend vulkan"));
     }
+    if let (Some(name), false) = (raw_option, options.raw) {
+        return Err(format!("{name} needs --input raw"));
+    }
+    // With fewer cycles the pulse is too short to compress to a clean response.
+    if options.raw && options.bandwidth * options.chirp_duration < MIN_TIME_BANDWIDTH - 1e-9 {
+        return Err(format!(
+            "bandwidth times pulse duration must be at least {MIN_TIME_BANDWIDTH}"
+        ));
+    }
+    if options.raw && !window_given && !options.equalise {
+        (options.window_name, options.window) = ("none", None);
+    }
+    if options.window.is_none() {
+        if !options.raw {
+            return Err("--window none needs --input raw".into());
+        }
+        if options.equalise {
+            return Err("--equalise needs a window: rect, hamming or hann".into());
+        }
+    }
     Ok(options)
 }
 
@@ -218,7 +305,8 @@ fn run_simulation(args: &[&str]) -> Result<(), Box<dyn Error>> {
     } else {
         Scene::straight_line(&params, options.pulses)
     };
-    let (window_name, window) = options.window;
+    // Without weighting the response is close to that of a rectangular window.
+    let window = options.window.unwrap_or_default();
     let cells = ResolutionCells::new(
         &scene.trajectory,
         &scene.ground,
@@ -244,12 +332,16 @@ fn run_simulation(args: &[&str]) -> Result<(), Box<dyn Error>> {
         params.range_spacing(),
         interpolator.taps() + 16,
     );
-    let config = SimConfig {
-        window,
-        ..SimConfig::new(&params)
-    };
     let target = PointTarget::unit(scene.ground.point(0.0, 0.0));
-    let data = simulate(&scene.trajectory, &[target], axis, &config);
+    let data = if options.raw {
+        simulate_and_compress(&options, &params, &scene, target, axis)
+    } else {
+        let config = SimConfig {
+            window,
+            ..SimConfig::new(&params)
+        };
+        simulate(&scene.trajectory, &[target], axis, &config)
+    };
     let cpu = |pixels: &[Vec3]| bp_cpu::backproject(&data, positions, pixels, interpolator);
     let measured = measure_point_target_with(
         |pixels| -> Result<_, Box<dyn Error>> {
@@ -265,16 +357,37 @@ fn run_simulation(args: &[&str]) -> Result<(), Box<dyn Error>> {
     )?;
 
     println!(
-        "{}, {} MHz, {window_name} window, {} pulses, incidence {:.2} deg",
+        "{}, {} MHz, {}, {} pulses, incidence {:.2} deg",
         if options.orbit {
             "circular orbit"
         } else {
             "straight line"
         },
         options.bandwidth / 1e6,
+        match options.window {
+            Some(_) => format!("{} window", options.window_name),
+            None => "no window".to_owned(),
+        },
         data.n_pulses(),
         cells.sin_incidence.asin().to_degrees(),
     );
+    // The time-bandwidth product of the chirp.
+    let bt = options.bandwidth * options.chirp_duration;
+    if options.raw {
+        println!(
+            "raw echoes of a {} us {}-chirp (B T = {bt:.0}), range compressed with the {} filter",
+            (options.chirp_duration * 1e9).round() / 1e3,
+            match options.chirp_direction {
+                ChirpDirection::Up => "up",
+                ChirpDirection::Down => "down",
+            },
+            if options.equalise {
+                "equalised"
+            } else {
+                "matched"
+            },
+        );
+    }
     let full_aperture = if options.orbit {
         Scene::circular_orbit(&params, None)
     } else {
@@ -290,6 +403,15 @@ fn run_simulation(args: &[&str]) -> Result<(), Box<dyn Error>> {
     println!("measured (target at 0, 0)");
     println!("{measured}");
     println!("theory");
+    if options.raw {
+        if options.equalise {
+            println!("textbook values; with equalisation the range response comes close to them");
+        } else {
+            println!(
+                "textbook values; in range, deviation from them is expected at finite B T = {bt:.0}"
+            );
+        }
+    }
     let theory = |ideal: IdealResponse, cell: f64| AxisResponse {
         peak: 0.0,
         width: ideal.width * cell,
@@ -341,6 +463,39 @@ fn run_simulation(args: &[&str]) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Simulates the raw chirp echoes of `target` and range compresses them onto
+/// `axis`.
+fn simulate_and_compress(
+    options: &Options,
+    params: &RadarParams,
+    scene: &Scene,
+    target: PointTarget,
+    axis: RangeAxis,
+) -> RangeCompressedData {
+    let chirp = Chirp {
+        bandwidth: params.range_bandwidth,
+        duration: options.chirp_duration,
+        direction: options.chirp_direction,
+    };
+    let replica = chirp.replica(params.range_oversampling * params.range_bandwidth);
+    let receive = ReceiveWindow::for_axis(&axis, &replica);
+    let config = RawSimConfig {
+        wavelength: params.wavelength(),
+        chirp,
+        pattern: AzimuthPattern::Isotropic,
+    };
+    let raw = simulate_raw(&scene.trajectory, &[target], receive, &config);
+    let window = options.window.map(|shape| SpectralWindow {
+        shape,
+        bandwidth: params.range_bandwidth,
+    });
+    let compressed = match window {
+        Some(window) if options.equalise => compress_equalised(&raw, &replica, window),
+        _ => compress(&raw, &replica, window),
+    };
+    compressed.data
+}
+
 /// Times the back-projection of a simulated target onto a grid.
 fn run_benchmark(args: &[&str]) -> Result<(), Box<dyn Error>> {
     /// The CPU gets a part of the pixels, for about this many pixels times pulses.
@@ -382,7 +537,7 @@ fn run_benchmark(args: &[&str]) -> Result<(), Box<dyn Error>> {
         interpolator.taps() + 16,
     );
     let config = SimConfig {
-        window: options.window.1,
+        window: options.window.unwrap_or_default(),
         ..SimConfig::new(&params)
     };
     let target = PointTarget::unit(scene.ground.point(0.0, 0.0));

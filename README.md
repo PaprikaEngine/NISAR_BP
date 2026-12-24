@@ -4,8 +4,11 @@ Back-projection processing for NISAR, written in Rust with Vulkan (ash).
 
 ## Status
 
-- Point-target simulator for range-compressed pulses, over a straight line above
-  a plane or a circular orbit above a spherical Earth.
+- Point-target simulators, over a straight line above a plane or a circular orbit
+  above a spherical Earth: of range-compressed pulses, and of raw linear-FM
+  chirp echoes.
+- Range compression by matched filtering, with an optional spectral window and
+  optional equalisation of the chirp spectrum (`src/rangecomp.rs`).
 - CPU back-projector in `f64`, the reference.
 - Vulkan back-projector in `f32`, for any GPU (see below).
 - Impulse-response analysis: peak position, -3 dB width, PSLR and ISLR along
@@ -16,6 +19,9 @@ cargo run -- devices                                    # list Vulkan devices
 cargo run -- simulate                                   # table against theory
 cargo run -- simulate --trajectory orbit --bandwidth 80 --window hamming
 cargo run -- simulate --backend vulkan                  # also compares with the CPU
+cargo run -- simulate --input raw                       # from raw chirp echoes
+cargo run -- simulate --input raw --chirp down --pulse-duration 40 --window hamming
+cargo run -- simulate --input raw --window hamming --equalise
 cargo run -- bench                                      # speed of GPU and CPU
 cargo run -- help                                       # all options
 cargo test -- --nocapture                               # tests, with measured values
@@ -24,6 +30,22 @@ cargo test -- --nocapture                               # tests, with measured v
 Run these inside the container (`docker compose run --rm dev ...`) or natively, see
 [Running on a GPU](#running-on-a-gpu).
 
+The chain is: point target, then range-compressed pulses, back-projector (CPU or
+Vulkan), impulse-response table. With `--input compressed` (the default) the
+pulses are simulated directly. With `--input raw`, raw chirp echoes are simulated
+and range compressed first.
+
+- `--window` then weights the spectrum in range compression. The default is
+  `none`, the plain matched filter.
+- The theory table always holds the textbook values. A chirp of finite
+  time-bandwidth product B T deviates from them: at 20 MHz and 25 µs (B T = 500)
+  a Hamming window gives a range PSLR of -41.7 dB, not -42.7 dB.
+  `tests/range_compression.rs` checks this against a model of the chirp spectrum.
+- `--equalise` divides the chirp spectrum out and comes close to the textbook
+  values (-42.7 dB). It is no longer the matched filter and costs a little
+  signal-to-noise ratio: at B T = 500, 0.19 dB with a rectangular window, against
+  0.04 dB without equalisation, and next to nothing extra with Hamming.
+
 The theoretical values assume an aperture no longer than the full one (the
 default). At 80 MHz and above, range migration lowers the along-track sidelobes
 slightly below the theoretical values.
@@ -31,10 +53,13 @@ slightly below the theoretical values.
 ### Known simplifications
 
 - Stop-and-go: the platform stands still between transmission and reception.
-- No Earth rotation.
+- No Earth rotation in the simulated scenes.
 - No per-pixel aperture selection: every pulse contributes to every pixel.
-- The output is not normalised.
-- Range-compressed input only.
+- The output of the back-projector is not normalised.
+- The range band is assumed to be centred on zero frequency.
+- Range compression discards the lags at which the pulse only partly overlaps the
+  receive window.
+- No input from products yet: all data are simulated, without noise.
 
 ## Vulkan back-projector
 

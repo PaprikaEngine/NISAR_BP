@@ -4,6 +4,16 @@
 //! back-projector ([`bp_cpu`]), both computing geometry and phase in `f64`. The
 //! Vulkan back-projector ([`bp_vulkan`]) computes in `f32` and is checked against it.
 //!
+//! The back-projectors take range-compressed pulses
+//! ([`data::RangeCompressedData`]). [`sim`] simulates these directly. They can also
+//! be made from raw chirp echoes: [`raw_sim`] simulates those and [`rangecomp`]
+//! compresses them. [`analysis`] measures the focused point target.
+//!
+//! Simplifications: stop-and-go; no Earth rotation in the simulated [`scene`]s;
+//! every pulse contributes to every pixel; the images are not normalised; the
+//! range band is centred on zero frequency; range compression discards the lags
+//! at which the pulse only partly overlaps the receive window.
+//!
 //! # Conventions
 //!
 //! - Units are SI; positions are Cartesian metres in one common,

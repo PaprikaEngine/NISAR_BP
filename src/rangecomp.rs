@@ -60,6 +60,12 @@ use crate::{
 /// the product specification.
 pub const DEFAULT_PULSE_DURATION: f64 = 25e-6;
 
+/// Least `|P(f)|²` that [`compress_equalised`] divides by, relative to the mean
+/// over the passband. It bounds the gain where the replica has next to no
+/// energy. Inside the band a linear FM pulse of large time-bandwidth product
+/// stays far above it.
+const EQUALISATION_FLOOR: f64 = 0.01;
+
 /// Sense of the frequency sweep of a linear FM pulse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ChirpDirection {
@@ -325,12 +331,57 @@ impl Compressed {
 /// ripples about its nominal value, so the response departs from the ideal one of
 /// the window by an amount that shrinks as `B T` grows. At `B T = 500` the
 /// unweighted (rectangular) response is 1.2 % wider than a sinc, and the
-/// Hamming sidelobes are 1 dB higher than ideal. The spectrum is not equalised.
+/// Hamming sidelobes are 1 dB higher than ideal. The spectrum is not equalised;
+/// [`compress_equalised`] does that.
 ///
 /// # Panics
 /// If the sampling rates differ, the replica is empty, has no energy in the
 /// passband or is longer than the receive window.
 pub fn compress(raw: &RawData, replica: &Replica, window: Option<SpectralWindow>) -> Compressed {
+    compress_filtered(raw, replica, window, false)
+}
+
+/// Like [`compress`], but equalising the spectrum of the replica within the
+/// passband, so that the response approaches that of the window itself.
+///
+/// The filter is `conj(P(f)) W(f) / |P(f)|²` for `|f| <= bandwidth / 2` and zero
+/// outside, which makes the compressed spectrum of an echo `W(f)` instead of
+/// `|P(f)|² W(f)`. Where `|P(f)|²` is below 1 % of its mean over the passband,
+/// that floor is divided by instead. Range axis, normalisation, phase and
+/// [`Compressed::coverage`] are as for [`compress`].
+///
+/// **This is not the matched filter**, which alone maximises the signal-to-noise
+/// ratio: equalisation raises the gain where the pulse has little energy, at the
+/// edges of the band, and the noise there with it. For a pulse of 20 MHz and
+/// 25 µs sampled at 24 MHz the signal-to-white-noise ratio of a peak, relative
+/// to that after the plain matched filter, is -0.19 dB with a rectangular window
+/// (-0.04 dB for [`compress`] with the same window) and -1.36 dB with a Hamming
+/// window (-1.36 dB: there the window's own loss dominates, and it tapers the
+/// edges where equalisation would amplify).
+///
+/// The equalisation is that of the sampled replica. It is exact for an echo
+/// delayed by a whole number of samples. In between, the samples of the echo are
+/// not quite a shifted copy of the replica, because the pulse ends abruptly and
+/// so is not band-limited, which leaves a small residue.
+///
+/// The impulse response of this filter has longer tails than the replica. Near
+/// the two ends of the output, where those reach beyond the receive window, the
+/// response is therefore slightly less well equalised.
+///
+/// # Panics
+/// As [`compress`].
+pub fn compress_equalised(raw: &RawData, replica: &Replica, window: SpectralWindow) -> Compressed {
+    compress_filtered(raw, replica, Some(window), true)
+}
+
+/// The filter is `conj(P) G`, with a real gain `G`: the window, divided by
+/// `|P|²` if `equalise`.
+fn compress_filtered(
+    raw: &RawData,
+    replica: &Replica,
+    window: Option<SpectralWindow>,
+    equalise: bool,
+) -> Compressed {
     let receive = *raw.window();
     let fs = receive.sample_rate;
     assert!(
@@ -354,16 +405,28 @@ pub fn compress(raw: &RawData, replica: &Replica, window: Option<SpectralWindow>
     let mut spectrum = vec![Complex64::ZERO; fft_len];
     spectrum[..taps].copy_from_slice(&replica.samples);
     forward.process(&mut spectrum);
-    let weights: Vec<f64> = (0..fft_len)
-        .map(|i| {
-            let signed = if i <= fft_len / 2 {
-                i as f64
-            } else {
-                i as f64 - fft_len as f64
-            };
-            window.map_or(1.0, |w| w.weight(signed * fs / fft_len as f64))
-        })
+    let frequency = |i: usize| {
+        let signed = if i <= fft_len / 2 {
+            i as f64
+        } else {
+            i as f64 - fft_len as f64
+        };
+        signed * fs / fft_len as f64
+    };
+    let mut weights: Vec<f64> = (0..fft_len)
+        .map(|i| window.map_or(1.0, |w| w.weight(frequency(i))))
         .collect();
+    if let (true, Some(w)) = (equalise, window) {
+        let (sum, count) = (0..fft_len)
+            .filter(|&i| frequency(i).abs() <= 0.5 * w.bandwidth)
+            .fold((0.0, 0usize), |(sum, count), i| {
+                (sum + spectrum[i].norm_sqr(), count + 1)
+            });
+        let floor = EQUALISATION_FLOOR * sum / count as f64;
+        for (weight, p) in weights.iter_mut().zip(&spectrum) {
+            *weight /= p.norm_sqr().max(floor);
+        }
+    }
     let zero_lag = spectrum
         .iter()
         .zip(&weights)
