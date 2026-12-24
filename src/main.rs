@@ -1,6 +1,7 @@
 //! Command-line front end: list Vulkan devices, analyse a simulated target, or
 //! measure the speed of a back-projector.
 
+mod bench;
 #[cfg(feature = "hdf5")]
 mod real;
 
@@ -17,11 +18,11 @@ use nisar_bp::{
     data::{RangeAxis, RangeCompressedData},
     geometry::{Timing, Vec3},
     grid::GroundGrid,
-    interp::SincInterpolator,
+    interp::Interpolation,
     params::RadarParams,
     rangecomp::{
         Chirp, ChirpDirection, DEFAULT_PULSE_DURATION, ReceiveWindow, SpectralWindow, compress,
-        compress_equalised,
+        compress_equalised, upsample,
     },
     raw_sim::{RawSimConfig, simulate_raw_with},
     scene::Scene,
@@ -32,11 +33,12 @@ use nisar_bp::{
 const USAGE: &str = "\
 usage: nisar-bp [devices]
        nisar-bp simulate [options]
-       nisar-bp bench [options]
+       nisar-bp bench [--quick] [--output <file>] [--device <index|name>]
+       nisar-bp bench single [options]
        nisar-bp focus --input <L0B file> --output <name> [options]
        nisar-bp compare --image <name> --rslc <RSLC file>
 
-common options:
+common options of simulate and bench single:
   --trajectory line|orbit|earth-fixed
                               platform path (default: line); orbit ignores the
                               rotation of the Earth, earth-fixed is an orbit of
@@ -61,10 +63,11 @@ common options:
                               and the default is none: the plain matched filter
   --pulses <n>                pulses, 100 to 100000 (default: full aperture of
                               the antenna, or what --beamwidth and --squint need;
-                              bench: 1024)
+                              bench single: 1024)
   --taps <n>                  interpolation kernel length, 4 to 64, even
-                              (default: 32; fewer are faster but less accurate)
-  --backend cpu|vulkan        (default: cpu; bench: vulkan)
+                              (default: 32; fewer are faster but less accurate),
+                              or <factor>x<n>: samples made finer first
+  --backend cpu|vulkan        (default: cpu; bench single: vulkan)
   --device <index|name>       Vulkan device, by number in the device list or part
                               of the name (default: discrete, integrated, CPU)
   --precision f32|f64         of the Vulkan shader (default: f32; f64 is a check)
@@ -81,7 +84,7 @@ simulate options:
                               defaults to rect then); no longer the matched
                               filter; needs --input raw
 
-bench options:
+bench single options:
   --grid <n>                  n x n pixels (default: 512)
   --spacing <m>               pixel spacing (default: 5)";
 
@@ -101,7 +104,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     match args.as_slice() {
         [] | ["devices"] => devices(),
         ["simulate", options @ ..] => run_simulation(options),
-        ["bench", options @ ..] => run_benchmark(options),
+        ["bench", "single", options @ ..] => run_benchmark(options),
+        ["bench", options @ ..] => bench::run(options),
         #[cfg(feature = "hdf5")]
         ["focus", options @ ..] => real::focus(options),
         #[cfg(feature = "hdf5")]
@@ -109,7 +113,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         #[cfg(not(feature = "hdf5"))]
         ["focus" | "compare", ..] => Err("this needs a build with --features hdf5".into()),
         ["help" | "--help" | "-h"] => {
-            println!("{USAGE}");
+            println!("{USAGE}\n\n{}", bench::USAGE);
             #[cfg(feature = "hdf5")]
             println!("\n{}", real::USAGE);
             Ok(())
@@ -158,7 +162,7 @@ struct Options {
     chirp_direction: ChirpDirection,
     equalise: bool,
     pulses: Option<usize>,
-    interpolator: SincInterpolator,
+    interpolation: Interpolation,
     vulkan: bool,
     config: VulkanConfig,
     grid: usize,
@@ -213,7 +217,7 @@ fn parse(mut args: &[&str], bench: bool) -> Result<Options, String> {
         chirp_direction: ChirpDirection::Up,
         equalise: false,
         pulses: bench.then_some(1024),
-        interpolator: SincInterpolator::default(),
+        interpolation: Interpolation::REFERENCE,
         vulkan: bench,
         config: VulkanConfig::default(),
         grid: 512,
@@ -321,12 +325,8 @@ fn parse(mut args: &[&str], bench: bool) -> Result<Options, String> {
                 options.pulses = Some(n);
             }
             "--taps" => {
-                let n: usize = value.parse().map_err(|_| invalid())?;
-                if !(4..=64).contains(&n) || !n.is_multiple_of(2) {
-                    return Err(format!("{}: expected an even number, 4 to 64", invalid()));
-                }
-                // The default kernel's ratio of window parameter to length.
-                options.interpolator = SincInterpolator::new(n, n as f64 / 4.0);
+                let parsed = value.parse();
+                options.interpolation = parsed.map_err(|e| format!("{}: {e}", invalid()))?;
             }
             "--backend" => {
                 options.vulkan = match *value {
@@ -424,11 +424,11 @@ fn vulkan_backend(options: &Options) -> Result<Option<VulkanBackprojector>, Box<
 
 fn print_kernel(options: &Options, params: &RadarParams) {
     println!(
-        "interpolation: {} taps, error at the band edge {:.1e}",
-        options.interpolator.taps(),
+        "interpolation: {}, error at the band edge {:.1e}",
+        options.interpolation,
         options
-            .interpolator
-            .band_edge_error(params.range_oversampling)
+            .interpolation
+            .tone_error(0.5 / params.range_oversampling)
     );
 }
 
@@ -436,7 +436,8 @@ fn print_kernel(options: &Options, params: &RadarParams) {
 fn run_simulation(args: &[&str]) -> Result<(), Box<dyn Error>> {
     let options = parse(args, false).map_err(|e| format!("{e}\n{USAGE}"))?;
     let vulkan = vulkan_backend(&options)?;
-    let interpolator = &options.interpolator;
+    let interpolation = options.interpolation;
+    let interpolator = &interpolation.kernel();
     let params = RadarParams {
         range_bandwidth: options.bandwidth,
         ..RadarParams::default()
@@ -485,7 +486,7 @@ fn run_simulation(args: &[&str]) -> Result<(), Box<dyn Error>> {
         positions,
         &cut_ends,
         params.range_spacing(),
-        interpolator.taps() + 16,
+        interpolation.taps().max(Interpolation::REFERENCE.taps()) + 16,
     );
     let target = PointTarget::unit(target_position);
     let data = if options.raw {
@@ -497,6 +498,7 @@ fn run_simulation(args: &[&str]) -> Result<(), Box<dyn Error>> {
         };
         simulate_with(trajectory, &[target], axis, &config, options.timing)
     };
+    let data = upsample(&data, interpolation);
     let processing = &options.processing;
     let cpu = |pixels: &[Vec3]| {
         bp_cpu::backproject_with(&data, trajectory, pixels, interpolator, processing)
@@ -599,7 +601,7 @@ fn run_simulation(args: &[&str]) -> Result<(), Box<dyn Error>> {
             cross: theory(range, cells.cross),
         }
     );
-    if options.vulkan || interpolator.taps() != SincInterpolator::default().taps() {
+    if options.vulkan || interpolation != Interpolation::REFERENCE {
         print_kernel(&options, &params);
     }
     if let Some(vulkan) = &vulkan {
@@ -683,7 +685,8 @@ fn run_benchmark(args: &[&str]) -> Result<(), Box<dyn Error>> {
 
     let options = parse(args, true).map_err(|e| format!("{e}\n{USAGE}"))?;
     let vulkan = vulkan_backend(&options)?;
-    let interpolator = &options.interpolator;
+    let interpolation = options.interpolation;
+    let interpolator = &interpolation.kernel();
     let params = RadarParams {
         range_bandwidth: options.bandwidth,
         ..RadarParams::default()
@@ -710,7 +713,7 @@ fn run_benchmark(args: &[&str]) -> Result<(), Box<dyn Error>> {
         positions,
         &border,
         params.range_spacing(),
-        interpolator.taps() + 16,
+        interpolation.taps().max(Interpolation::REFERENCE.taps()) + 16,
     );
     let config = SimConfig {
         window: options.window.unwrap_or_default(),
@@ -719,6 +722,7 @@ fn run_benchmark(args: &[&str]) -> Result<(), Box<dyn Error>> {
     let target = PointTarget::unit(scene.ground.point(0.0, 0.0));
     let trajectory = &scene.trajectory;
     let data = simulate_with(trajectory, &[target], axis, &config, options.timing);
+    let data = upsample(&data, interpolation);
     let pixels = grid.pixels();
     println!(
         "{n} x {n} pixels at {} m, {} pulses of {} samples",

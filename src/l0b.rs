@@ -833,7 +833,7 @@ impl Channel {
 
     /// Fast time of samples from number `first` on, relative to the centre of the
     /// pulse.
-    fn receive_window(&self, first: usize, len: usize) -> ReceiveWindow {
+    pub(crate) fn receive_window(&self, first: usize, len: usize) -> ReceiveWindow {
         ReceiveWindow {
             start: 2.0 * self.slant_range(first) / SPEED_OF_LIGHT - 0.5 * self.chirp_duration,
             sample_rate: self.sample_rate(),
@@ -913,6 +913,32 @@ impl Channel {
         Ok(valid)
     }
 
+    /// The samples of the given pulses that hold echoes, without looking at them:
+    /// [`Self::valid_samples`], or none for pulses that are marked as empty or, with
+    /// [`ReadOptions::exclude_noise_only`], that contain no echo.
+    pub fn echo_samples(
+        &self,
+        pulses: Range<usize>,
+        options: ReadOptions,
+    ) -> Result<Vec<Vec<Range<usize>>>> {
+        let mut valid = self.valid_samples(pulses.clone())?;
+        let mask_path = format!("{}/{}", self.rx_group, paths::PULSE_VALID);
+        let mask = optional(self.flags(&mask_path, &pulses))?;
+        let cal_types = if options.exclude_noise_only {
+            self.cal_types(pulses)?
+        } else {
+            None
+        };
+        for (n, ranges) in valid.iter_mut().enumerate() {
+            let empty = mask.as_ref().is_some_and(|m| !m[n])
+                || cal_types.as_ref().is_some_and(|c| c[n].is_noise_only());
+            if empty {
+                ranges.clear();
+            }
+        }
+        Ok(valid)
+    }
+
     /// Reads and decodes a block for focusing; see [`Self::read_with`].
     pub fn read(&self, pulses: Range<usize>, samples: Range<usize>) -> Result<RawBlock> {
         self.read_with(pulses, samples, ReadOptions::default())
@@ -928,6 +954,18 @@ impl Channel {
         pulses: Range<usize>,
         samples: Range<usize>,
         options: ReadOptions,
+    ) -> Result<RawBlock> {
+        let valid = self.echo_samples(pulses.clone(), options)?;
+        self.read_valid(pulses, samples, options, &valid)
+    }
+
+    /// [`Self::read_with`] with the [`Self::echo_samples`] of the pulses.
+    pub(crate) fn read_valid(
+        &self,
+        pulses: Range<usize>,
+        samples: Range<usize>,
+        options: ReadOptions,
+        valid: &[Vec<Range<usize>>],
     ) -> Result<RawBlock> {
         self.check_pulses(&pulses)?;
         if samples.is_empty() || samples.end > self.n_samples {
@@ -954,14 +992,6 @@ impl Channel {
         } else {
             None
         };
-        let valid = self.valid_samples(pulses.clone())?;
-        let mask_path = format!("{}/{}", self.rx_group, paths::PULSE_VALID);
-        let mask = optional(self.flags(&mask_path, &pulses))?;
-        let cal_types = if options.exclude_noise_only {
-            self.cal_types(pulses.clone())?
-        } else {
-            None
-        };
 
         let len = samples.len();
         let mut data = self.decode(&pulses, &samples)?;
@@ -975,11 +1005,6 @@ impl Channel {
                 let mut invalid = not_finite(row);
                 for range in &invalid {
                     row[range.clone()].fill(Complex32::ZERO);
-                }
-                let empty = mask.as_ref().is_some_and(|m| !m[n])
-                    || cal_types.as_ref().is_some_and(|c| c[n].is_noise_only());
-                if empty {
-                    return std::iter::once(0..len).collect();
                 }
                 invalid.extend(complement(&valid[n], &samples));
                 invalid
@@ -1047,7 +1072,7 @@ fn not_finite(row: &[Complex32]) -> Vec<Range<usize>> {
 }
 
 /// The parts of `window` outside all `valid` ranges, relative to its start.
-fn complement(valid: &[Range<usize>], window: &Range<usize>) -> Vec<Range<usize>> {
+pub(crate) fn complement(valid: &[Range<usize>], window: &Range<usize>) -> Vec<Range<usize>> {
     let mut valid = valid.to_vec();
     valid.sort_by_key(|r| r.start);
     let mut gaps = Vec::new();

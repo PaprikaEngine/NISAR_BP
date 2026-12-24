@@ -96,12 +96,26 @@
 //! alternative since it blends with 8 bits only. [`KERNEL_ROWS`] rows per sample
 //! interval, blended linearly, are accurate to 2e-6.
 //!
+//! For kernels of up to 8 taps, as for upsampled data ([`crate::interp`]), polynomials
+//! of degree 7 are as accurate. The shader is compiled with their coefficients, which
+//! replaces the only memory accesses that differ from pixel to pixel besides those to the
+//! echoes. [`VulkanConfig::kernel_table`] turns this off.
+//!
 //! # Skipping pulses
 //!
 //! With a beam, the CPU finds for each tile the range of pulses that can have any
 //! weight in it. For each batch of pulses only the tiles that need one of them are
 //! uploaded and processed, only the geometry of the pulses they need is computed,
-//! and the shader loops over these alone.
+//! and the shader loops over these alone. For all pulses but those at the ends of its
+//! range, a tile is inside the beam as a whole. Without a taper their weight is 1, and
+//! neither CPU nor shader computes their position in the beam.
+//!
+//! # Overlap
+//!
+//! There are two sets of buffers. While the device works on one chunk of pixels and
+//! pulses, a thread computes the geometry of the next one into the other set.
+//! [`Stats::profile`] tells how long each stage took; "wait for geometry" is the time
+//! the device had nothing to do for want of input.
 //!
 //! # Bounded work
 //!
@@ -116,7 +130,7 @@ use std::{
     f64::consts::PI,
     mem::MaybeUninit,
     ops::Range,
-    sync::Arc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
@@ -128,7 +142,8 @@ use crate::{
     aperture::{BackprojectionConfig, Normalisation, Track},
     data::{RangeAxis, RangeCompressedData},
     geometry::{Trajectory, Vec3},
-    interp::SincInterpolator,
+    interp::{KernelPolynomials, SincInterpolator},
+    profile::Profile,
     sim::RangeWindow,
     tiling::{Tile, Tiling},
     vulkan::{
@@ -153,6 +168,12 @@ const FIRST_DISPATCH_TAPS: u64 = 1 << 26;
 const MIN_DISPATCH_PULSES: usize = 64;
 
 const N_BUFFERS: usize = 7;
+
+/// Sets of buffers with [`VulkanConfig::overlap`].
+const N_SLOTS: usize = 2;
+
+/// Default of [`VulkanConfig::workgroup_size`]. `nisar-bp bench` compares others.
+pub const DEFAULT_WORKGROUP_SIZE: u32 = 64;
 
 /// Floating-point type of the shader's geometry, phase and sums.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -180,6 +201,13 @@ pub struct VulkanConfig {
     pub max_buffer_bytes: u64,
     /// Upper limit to the work groups per dispatch, besides that of the device.
     pub max_workgroups: u32,
+    /// Pixels per work group, as far as the device allows it.
+    pub workgroup_size: u32,
+    /// Prepare the next chunk while the device works on one, at the cost of a second set
+    /// of buffers.
+    pub overlap: bool,
+    /// Take the weights of short kernels from the table too, instead of computing them.
+    pub kernel_table: bool,
     /// Use staging buffers even on unified memory. For testing.
     pub force_staging: bool,
 }
@@ -195,13 +223,16 @@ impl Default for VulkanConfig {
             max_pulses_per_batch: 1024,
             max_buffer_bytes: 256 << 20,
             max_workgroups: u32::MAX,
+            workgroup_size: DEFAULT_WORKGROUP_SIZE,
+            overlap: true,
+            kernel_table: false,
             force_staging: false,
         }
     }
 }
 
-/// How a back-projection was divided up.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// How a back-projection was divided up, and how long it took.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Stats {
     pub tiles: usize,
     /// Those that any tile needs.
@@ -214,6 +245,10 @@ pub struct Stats {
     pub dispatch_time: Duration,
     /// Pixels times pulses, without the pulses skipped for whole tiles.
     pub pixel_pulses: u64,
+    /// Bytes written for the device.
+    pub uploaded: u64,
+    /// Time spent on each stage. The first ones overlap with the others.
+    pub profile: Profile,
 }
 
 /// Back-projector on one Vulkan device. Creating it is slow; reuse it.
@@ -224,8 +259,10 @@ pub struct VulkanBackprojector {
     speed: Cell<Option<f64>>,
     commands: Commands,
     layout: Layout,
-    /// By kernel length and whether there is a beam.
-    pipelines: RefCell<HashMap<(usize, bool), Pipeline>>,
+    pipelines: RefCell<HashMap<Constants, Pipeline>>,
+    /// Kept from call to call.
+    kernel: RefCell<Option<SharedBuffer>>,
+    slots: RefCell<Vec<Slot>>,
     device: Arc<Device>,
 }
 
@@ -237,6 +274,9 @@ struct Limits {
     workgroup_size: u32,
 }
 
+/// Values of the shader's specialisation constants 0, 1, ..., which identify a pipeline.
+type Constants = Vec<u32>;
+
 impl VulkanBackprojector {
     pub fn new(config: VulkanConfig) -> Result<Self> {
         let invalid = |why: &str| Err(VulkanError::InvalidInput(why.into()));
@@ -247,6 +287,7 @@ impl VulkanBackprojector {
         if config.max_pulses_per_batch == 0
             || config.max_workgroups == 0
             || config.max_dispatch_work == 0
+            || config.workgroup_size == 0
         {
             return invalid("limits must not be zero");
         }
@@ -261,18 +302,19 @@ impl VulkanBackprojector {
                 .min(l.max_storage_buffer_range.into())
                 .min(device.max_allocation)
                 // Leaves half of the memory to others, even with all buffers full.
-                .min(device.info.device_memory / (2 * N_BUFFERS as u64)),
+                .min(device.info.device_memory / (2 * (N_SLOTS * N_BUFFERS) as u64)),
             workgroups: config.max_workgroups.min(l.max_compute_work_group_count[0]),
-            workgroup_size: 64
-                .min(l.max_compute_work_group_size[0])
-                .min(l.max_compute_work_group_invocations),
-        };
+            workgroup_size: 0,
+        }
+        .with_workgroup_size(config.workgroup_size, l);
         Ok(Self {
             limits,
             speed: Cell::new(None),
             commands: Commands::new(&device)?,
             layout: Layout::new(&device)?,
             pipelines: RefCell::default(),
+            kernel: RefCell::default(),
+            slots: RefCell::default(),
             device,
             config,
         })
@@ -280,6 +322,41 @@ impl VulkanBackprojector {
 
     pub fn device_info(&self) -> &DeviceInfo {
         &self.device.info
+    }
+
+    pub fn config(&self) -> &VulkanConfig {
+        &self.config
+    }
+
+    /// Changes [`VulkanConfig::workgroup_size`]. Returns the size in effect.
+    pub fn set_workgroup_size(&mut self, size: u32) -> u32 {
+        self.config.workgroup_size = size.max(1);
+        let limits = self.limits;
+        self.limits = limits.with_workgroup_size(size.max(1), &self.device.limits);
+        self.speed.set(None);
+        self.limits.workgroup_size
+    }
+
+    /// Changes [`VulkanConfig::dispatch_time`].
+    pub fn set_dispatch_time(&mut self, time: Duration) {
+        self.config.dispatch_time = time;
+        self.speed.set(None);
+    }
+
+    /// Changes [`VulkanConfig::overlap`].
+    pub fn set_overlap(&mut self, overlap: bool) {
+        self.config.overlap = overlap;
+    }
+
+    /// Changes [`VulkanConfig::kernel_table`].
+    pub fn set_kernel_table(&mut self, table: bool) {
+        self.config.kernel_table = table;
+        self.speed.set(None);
+    }
+
+    /// Driver and limits, in several lines.
+    pub fn describe_device(&self) -> String {
+        self.device.describe()
     }
 
     /// Side of the cubes that make the tiles, m.
@@ -382,6 +459,8 @@ impl VulkanBackprojector {
     ) -> Result<(Vec<Complex64>, Stats)> {
         let axis = *data.range_axis();
         let taps = interpolator.taps();
+        let mut stats = Stats::default();
+        let start = Instant::now();
         let kernel = kernel_table(interpolator);
         let budget = self.limits.buffer_bytes;
         let plan = Plan::new::<T>(budget, self.config.max_pulses_per_batch, data, kernel.len())?;
@@ -391,136 +470,203 @@ impl VulkanBackprojector {
         let batch_len = plan.pulses_per_batch.min(n_pulses);
         // No pixel is farther than this from the centre of its tile.
         let radius = extent * 0.75f64.sqrt() * (1.0 + 1e-9);
-        let used: Vec<Range<usize>> = tiling
+        let (used, inner): (Vec<Range<usize>>, Vec<Range<usize>>) = tiling
             .tiles
             .par_iter()
-            .map(|tile| track.pulses(tile.centre, radius))
-            .collect();
+            .map(|tile| {
+                let used = track.pulses(tile.centre, radius);
+                let inner = track.inner_pulses(tile.centre, radius, &used);
+                (used, inner)
+            })
+            .unzip();
         let batches = plan_batches(&plan, &tiling.tiles, &used, n_pulses, batch_len);
         let most = |f: fn(&Chunk) -> usize| {
             let chunks = batches.iter().flat_map(|b| &b.chunks);
-            chunks.map(f).max().unwrap_or(0)
+            // Buffers must not be empty, even if no pulse sees any pixel.
+            chunks.map(f).max().unwrap_or(0).max(1)
         };
         let (most_pixels, most_tiles) = (most(|c| c.pixels.len()), most(|c| c.tiles.len()));
-        // Buffers must not be empty, even if no pulse sees any pixel.
-        let (most_pixels, most_tiles) = (most_pixels.max(1), most_tiles.max(1));
         let beam = config.beam;
+        let taper = track.is_tapered();
 
-        let buffer = |size: usize, transfer| {
-            SharedBuffer::new(
-                &self.device,
-                size as u64,
-                transfer,
-                self.config.force_staging,
-            )
-        };
-        let beams = if beam.is_some() {
-            most_tiles * batch_len
+        let entries = most_tiles * batch_len;
+        let sizes = [
+            batch_len * axis.len * size_of::<Complex32>(),
+            most_pixels * size_of::<Pixel<T>>(),
+            entries * size_of::<TilePulse<T>>(),
+            most_pixels * size_of::<[T; 4]>(),
+            if beam.is_some() { entries } else { 1 } * size_of::<TileBeam<T>>(),
+            most_tiles * size_of::<[u32; 4]>(),
+        ];
+        let staging = self.config.force_staging;
+        let mut kernel_buffer = self.kernel.borrow_mut();
+        let kernel_bytes = size_of_val(kernel.as_slice());
+        SharedBuffer::ensure(
+            &mut kernel_buffer,
+            &self.device,
+            kernel_bytes,
+            Transfer::Upload,
+            staging,
+        )?;
+        let kernel_buffer = kernel_buffer.as_mut().expect("just made");
+        copy(kernel_buffer.write(kernel.len()), &kernel);
+        self.transfer(kernel_buffer, kernel_bytes)?;
+        stats.uploaded += kernel_bytes as u64;
+
+        let mut slots = std::mem::take(&mut *self.slots.borrow_mut());
+        let n_slots = if self.config.overlap { N_SLOTS } else { 1 };
+        slots.truncate(n_slots);
+        slots.resize_with(n_slots, Slot::default);
+        for (slot, &set) in slots.iter_mut().zip(&self.layout.sets) {
+            slot.prepare(&self.device, set, sizes, staging)?;
+            self.layout.bind(&self.device, slot, kernel_buffer);
+        }
+
+        let polynomials = if self.config.kernel_table {
+            None
         } else {
-            1
+            interpolator.polynomials()
         };
-        let mut buffers = Buffers {
-            echoes: buffer(
-                batch_len * axis.len * size_of::<Complex32>(),
-                Transfer::Upload,
-            )?,
-            pixels: buffer(most_pixels * size_of::<Pixel<T>>(), Transfer::Upload)?,
-            tile_pulses: buffer(
-                most_tiles * batch_len * size_of::<TilePulse<T>>(),
-                Transfer::Upload,
-            )?,
-            kernel: buffer(size_of_val(kernel.as_slice()), Transfer::Upload)?,
-            sums: buffer(most_pixels * size_of::<[T; 4]>(), Transfer::Readback)?,
-            tile_beams: buffer(beams * size_of::<TileBeam<T>>(), Transfer::Upload)?,
-            pulse_ranges: buffer(most_tiles * size_of::<[u32; 2]>(), Transfer::Upload)?,
-        };
-        copy(buffers.kernel.write(kernel.len()), &kernel);
-        self.transfer(&buffers.kernel, size_of_val(kernel.as_slice()))?;
-        self.layout.bind(&self.device, &buffers);
-
+        let mut constants: Constants = vec![
+            self.limits.workgroup_size,
+            taps as u32,
+            KERNEL_ROWS as u32,
+            beam.is_some().into(),
+            taper.into(),
+            polynomials.is_some().into(),
+        ];
+        let KernelPolynomials { even, odd } = polynomials.unwrap_or_default();
+        constants.extend(even.iter().chain(&odd).flatten().map(|c| c.to_bits()));
         let mut pipelines = self.pipelines.borrow_mut();
-        let pipeline = match pipelines.entry((taps, beam.is_some())) {
+        let pipeline = match pipelines.entry(constants) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => e.insert(Pipeline::new(
-                &self.device,
-                &self.layout,
-                T::SHADER,
-                [
-                    self.limits.workgroup_size,
-                    taps as u32,
-                    KERNEL_ROWS as u32,
-                    beam.is_some().into(),
-                ],
-            )?),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let pipeline = Pipeline::new(&self.device, &self.layout, T::SHADER, e.key())?;
+                e.insert(pipeline)
+            }
         };
 
-        let mut stats = Stats {
-            tiles: tiling.tiles.len(),
-            pulse_batches: batches.len(),
-            pixel_chunks: batches.iter().map(|b| b.chunks.len()).max().unwrap_or(0),
-            ..Stats::default()
-        };
-        // Sums and weights, in the order of the tiling.
-        let mut totals = vec![(Complex64::ZERO, 0.0); pixels.len()];
-        // Tiles whose pixels are in the buffer.
-        let mut loaded: &[usize] = &[];
-        for batch in &batches {
+        stats.tiles = tiling.tiles.len();
+        stats.pulse_batches = batches.len();
+        stats.pixel_chunks = batches.iter().map(|b| b.chunks.len()).max().unwrap_or(0);
+        stats.profile.add("gpu: set-up", start.elapsed());
+
+        // Computes the input of one chunk into the host side of a slot.
+        let fill = |slot: &mut Slot, batch_index: usize, chunk: &Chunk| {
+            let mut profile = Profile::default();
+            let mut transfers = Vec::new();
+            let batch = &batches[batch_index];
             let pulses = batch.pulses.clone();
-            let echoes = &data.samples()[pulses.start * axis.len..pulses.end * axis.len];
-            copy(buffers.echoes.write(echoes.len()), echoes);
-            self.transfer(&buffers.echoes, size_of_val(echoes))?;
-
-            for chunk in &batch.chunks {
-                let tiles = &batch.tiles[chunk.tiles.clone()];
-                if loaded != tiles {
-                    fill_pixels::<T>(
-                        buffers.pixels.write(chunk.pixels.len()),
-                        tiles,
-                        &tiling,
-                        pixels,
-                    );
-                    let bytes = chunk.pixels.len() * size_of::<Pixel<T>>();
-                    self.transfer(&buffers.pixels, bytes)?;
-                    loaded = tiles;
-                }
-                // What each tile needs of the batch, counted from the batch's start.
-                let parts: Vec<TilePart> = tiles
-                    .iter()
-                    .map(|&i| TilePart {
-                        centre: tiling.tiles[i].centre,
-                        n_pixels: tiling.tiles[i].pixels.len(),
-                        pulses: overlap(&used[i], &pulses),
-                    })
-                    .collect();
-                let entries = tiles.len() * pulses.len();
+            let tiles = &batch.tiles[chunk.tiles.clone()];
+            if slot.batch != Some(batch_index) {
+                profile.time("gpu: copy echoes", || {
+                    let echoes = &data.samples()[pulses.start * axis.len..pulses.end * axis.len];
+                    copy(slot.buffer(ECHOES).write(echoes.len()), echoes);
+                    transfers.push((ECHOES, size_of_val(echoes)));
+                });
+                slot.batch = Some(batch_index);
+            }
+            if slot.tiles != tiles {
+                profile.time("gpu: pixels", || {
+                    let to = slot.buffer(PIXELS).write(chunk.pixels.len());
+                    fill_pixels::<T>(to, tiles, &tiling, pixels);
+                    transfers.push((PIXELS, chunk.pixels.len() * size_of::<Pixel<T>>()));
+                });
+                slot.tiles = tiles.to_vec();
+            }
+            // What each tile needs of the batch, counted from the batch's start.
+            let parts: Vec<TilePart> = tiles
+                .iter()
+                .map(|&i| TilePart {
+                    centre: tiling.tiles[i].centre,
+                    n_pixels: tiling.tiles[i].pixels.len(),
+                    pulses: overlap(&used[i], &pulses),
+                    inner: overlap(&inner[i], &pulses),
+                })
+                .collect();
+            let entries = tiles.len() * pulses.len();
+            profile.time("gpu: geometry", || {
                 fill_tile_pulses::<T>(
-                    buffers.tile_pulses.write(entries),
+                    slot.buffer(TILE_PULSES).write(entries),
                     &parts,
                     track,
                     &pulses,
                     &axis,
                     data.wavelength(),
                 );
-                self.transfer(&buffers.tile_pulses, entries * size_of::<TilePulse<T>>())?;
+                transfers.push((TILE_PULSES, entries * size_of::<TilePulse<T>>()));
                 if beam.is_some() {
-                    fill_tile_beams::<T>(buffers.tile_beams.write(entries), &parts, track, &pulses);
-                    self.transfer(&buffers.tile_beams, entries * size_of::<TileBeam<T>>())?;
-                    let ranges: Vec<[u32; 2]> = parts
+                    let to = slot.buffer(TILE_BEAMS).write(entries);
+                    fill_tile_beams::<T>(to, &parts, track, &pulses, taper);
+                    transfers.push((TILE_BEAMS, entries * size_of::<TileBeam<T>>()));
+                    let ranges: Vec<[u32; 4]> = parts
                         .iter()
-                        .map(|p| [p.pulses.start as u32, p.pulses.end as u32])
+                        .map(|p| [p.pulses.start, p.pulses.end, p.inner.start, p.inner.end])
+                        .map(|range| range.map(|n| n as u32))
                         .collect();
-                    copy(buffers.pulse_ranges.write(ranges.len()), &ranges);
-                    self.transfer(&buffers.pulse_ranges, size_of_val(ranges.as_slice()))?;
+                    copy(slot.buffer(PULSE_RANGES).write(ranges.len()), &ranges);
+                    transfers.push((PULSE_RANGES, size_of_val(ranges.as_slice())));
                 }
+            });
+            (parts, transfers, profile)
+        };
 
+        // Sums and weights, in the order of the tiling.
+        let mut totals = vec![(Complex64::ZERO, 0.0); pixels.len()];
+        let mut jobs = batches
+            .iter()
+            .enumerate()
+            .flat_map(|(i, batch)| batch.chunks.iter().map(move |chunk| (i, chunk)));
+        std::thread::scope(|scope| {
+            // Slots go to the thread that fills them, and come back. It ends when the
+            // channels are dropped here, and the other way round if it panics.
+            let (to_fill, empty) = mpsc::channel::<(Slot, usize, &Chunk)>();
+            let (filled, ready) = mpsc::channel();
+            let fill = &fill;
+            scope.spawn(move || {
+                for (mut slot, batch, chunk) in empty {
+                    let input = fill(&mut slot, batch, chunk);
+                    if filled.send((slot, batch, chunk, input)).is_err() {
+                        return;
+                    }
+                }
+            });
+            let gone = "the other thread only ends after this one";
+            let mut filling = 0;
+            loop {
+                while let Some(slot) = slots.pop() {
+                    let Some((batch, chunk)) = jobs.next() else {
+                        slots.push(slot);
+                        break;
+                    };
+                    to_fill.send((slot, batch, chunk)).expect(gone);
+                    filling += 1;
+                }
+                if filling == 0 {
+                    return Ok(());
+                }
+                let wait = Instant::now();
+                let (slot, batch, chunk, (parts, transfers, profile)) = ready.recv().expect(gone);
+                filling -= 1;
+                stats.profile.merge(&profile);
+                stats.profile.add("gpu: wait for geometry", wait.elapsed());
+
+                let start = Instant::now();
+                for (buffer, bytes) in transfers {
+                    self.transfer(&slot.buffers[buffer], bytes)?;
+                    stats.uploaded += bytes as u64;
+                }
+                stats.profile.add("gpu: staging copies", start.elapsed());
+
+                let batch = &batches[batch];
                 let push = Push {
                     cycles_per_metre: T::from_f64(2.0 / data.wavelength()),
                     samples_per_metre: T::from_f64(1.0 / axis.spacing),
                     first_pixel: 0,
                     n_pixels: chunk.pixels.len() as u32,
                     first_pulse: 0,
-                    n_pulses: pulses.len() as u32,
-                    pulses_per_tile: pulses.len() as u32,
+                    n_pulses: batch.pulses.len() as u32,
+                    pulses_per_tile: batch.pulses.len() as u32,
                     samples_per_pulse: axis.len as u32,
                     accumulate: 0,
                     taper: match beam.map(|b| b.window) {
@@ -528,16 +674,32 @@ impl VulkanBackprojector {
                         Some(RangeWindow::Rectangular) | None => 0.0,
                     },
                 };
-                self.dispatch_all(pipeline, push, &parts, taps, &mut stats)?;
+                let before = stats.dispatch_time;
+                self.dispatch_all(pipeline, slot.set, push, &parts, taps, &mut stats)?;
+                stats
+                    .profile
+                    .add("gpu: dispatches", stats.dispatch_time - before);
 
-                let bytes = chunk.pixels.len() * size_of::<[T; 4]>();
-                self.transfer(&buffers.sums, bytes)?;
+                let start = Instant::now();
+                self.transfer(
+                    &slot.buffers[SUMS],
+                    chunk.pixels.len() * size_of::<[T; 4]>(),
+                )?;
                 // SAFETY: the dispatches covered all pixels of the chunk.
-                let sums = unsafe { buffers.sums.read::<[T; 4]>(chunk.pixels.len()) };
+                let sums = unsafe { slot.buffers[SUMS].read::<[T; 4]>(chunk.pixels.len()) };
+                let tiles = &batch.tiles[chunk.tiles.clone()];
                 add_sums(&mut totals, sums, tiles, &tiling);
+                stats.profile.add("gpu: add sums", start.elapsed());
+                slots.push(slot);
             }
+        })?;
+        // What they hold means nothing to the next call.
+        for slot in &mut slots {
+            slot.forget();
         }
+        *self.slots.borrow_mut() = slots;
 
+        let start = Instant::now();
         let mut image = vec![Complex64::ZERO; pixels.len()];
         for (&i, &(total, weights)) in tiling.order.iter().zip(&totals) {
             image[i as usize] = match config.normalisation {
@@ -545,6 +707,7 @@ impl VulkanBackprojector {
                 _ => total,
             };
         }
+        stats.profile.add("gpu: add sums", start.elapsed());
         Ok((image, stats))
     }
 
@@ -562,6 +725,7 @@ impl VulkanBackprojector {
     fn dispatch_all<T: Real>(
         &self,
         pipeline: &Pipeline,
+        set: vk::DescriptorSet,
         all: Push<T>,
         parts: &[TilePart],
         taps: usize,
@@ -606,7 +770,7 @@ impl VulkanBackprojector {
                 let start = Instant::now();
                 self.commands.run(|commands| {
                     let groups = push.n_pixels.div_ceil(self.limits.workgroup_size);
-                    self.layout.record(commands, pipeline, &push, groups);
+                    self.layout.record(commands, pipeline, set, &push, groups);
                 })?;
                 let elapsed = start.elapsed();
                 self.learn_speed((pixel_pulses * taps) as f64, elapsed);
@@ -638,6 +802,18 @@ impl VulkanBackprojector {
         // A dispatch far below the target says little about a full one.
         if !(small && measured < old) {
             self.speed.set(Some(measured.min(2.0 * old)));
+        }
+    }
+}
+
+impl Limits {
+    /// With as many pixels per work group as wanted, or as the device can have.
+    fn with_workgroup_size(self, wanted: u32, device: &vk::PhysicalDeviceLimits) -> Self {
+        Self {
+            workgroup_size: wanted
+                .min(device.max_compute_work_group_size[0])
+                .min(device.max_compute_work_group_invocations),
+            ..self
         }
     }
 }
@@ -713,6 +889,8 @@ struct TilePart {
     n_pixels: usize,
     /// Counted from the start of the batch.
     pulses: Range<usize>,
+    /// Those of them that have the whole tile inside the beam.
+    inner: Range<usize>,
 }
 
 /// Part of `range` within `window`, counted from the start of `window`.
@@ -928,14 +1106,14 @@ fn fill_tile_pulses<T: Real>(
     to.par_chunks_mut(pulses.len())
         .zip(tiles)
         .for_each(|(to, tile)| {
-            for n in tile.pulses.clone() {
-                let local = track.local_range(pulses.start + n, tile.centre);
+            let used = pulses.start + tile.pulses.start..pulses.start + tile.pulses.end;
+            track.local_ranges(used, tile.centre, |n, local| {
                 let u = local.gradient;
                 let cycles = 2.0 * local.range / wavelength;
                 let index = axis.index(local.range);
                 // Far outside the samples the exact index does not matter.
                 let whole = index.floor().clamp(-1e9, 1e9);
-                to[n].write(TilePulse {
+                to[n - pulses.start].write(TilePulse {
                     direction: [u.x, u.y, u.z].map(T::from_f64),
                     inverse_range: T::from_f64(1.0 / local.range),
                     cycles: T::from_f64(cycles - cycles.floor()),
@@ -943,21 +1121,25 @@ fn fill_tile_pulses<T: Real>(
                     index: whole as i32,
                     unused: 0,
                 });
-            }
+            });
         });
 }
 
-/// As [`fill_tile_pulses`].
+/// As [`fill_tile_pulses`], but unless `all` leaves out the inner ones too.
 fn fill_tile_beams<T: Real>(
     to: &mut [MaybeUninit<TileBeam<T>>],
     tiles: &[TilePart],
     track: &Track,
     pulses: &Range<usize>,
+    all: bool,
 ) {
     to.par_chunks_mut(pulses.len())
         .zip(tiles)
         .for_each(|(to, tile)| {
             for n in tile.pulses.clone() {
+                if !all && tile.inner.contains(&n) {
+                    continue;
+                }
                 let local = track.local_beam(pulses.start + n, tile.centre);
                 let g = local.gradient;
                 to[n].write(TileBeam {
@@ -996,30 +1178,78 @@ fn add_sums<T: Real>(
     });
 }
 
-struct Buffers {
-    echoes: SharedBuffer,
-    pixels: SharedBuffer,
-    tile_pulses: SharedBuffer,
-    kernel: SharedBuffer,
-    sums: SharedBuffer,
-    tile_beams: SharedBuffer,
-    pulse_ranges: SharedBuffer,
+// Buffers of a slot.
+const ECHOES: usize = 0;
+const PIXELS: usize = 1;
+const TILE_PULSES: usize = 2;
+const SUMS: usize = 3;
+const TILE_BEAMS: usize = 4;
+const PULSE_RANGES: usize = 5;
+
+/// Bindings in the shader of these buffers, and of the kernel.
+const BINDINGS: [u32; N_BUFFERS - 1] = [0, 1, 2, 4, 5, 6];
+const KERNEL_BINDING: u32 = 3;
+
+/// Buffers for one chunk of pixels and pulses.
+#[derive(Default)]
+struct Slot {
+    buffers: Vec<SharedBuffer>,
+    set: vk::DescriptorSet,
+    /// The batch whose echoes are in the buffer, and the tiles whose pixels are.
+    batch: Option<usize>,
+    tiles: Vec<usize>,
 }
 
-/// Pipeline layout and the one descriptor set.
+impl Slot {
+    /// Makes the buffers at least as large as `sizes`, in bytes. The device must be
+    /// idle.
+    fn prepare(
+        &mut self,
+        device: &Arc<Device>,
+        set: vk::DescriptorSet,
+        sizes: [usize; N_BUFFERS - 1],
+        staging: bool,
+    ) -> Result<()> {
+        self.set = set;
+        self.forget();
+        let mut old = std::mem::take(&mut self.buffers).into_iter();
+        for (i, size) in sizes.into_iter().enumerate() {
+            let transfer = if i == SUMS {
+                Transfer::Readback
+            } else {
+                Transfer::Upload
+            };
+            let mut buffer = old.next();
+            SharedBuffer::ensure(&mut buffer, device, size, transfer, staging)?;
+            self.buffers.extend(buffer);
+        }
+        Ok(())
+    }
+
+    fn forget(&mut self) {
+        self.batch = None;
+        self.tiles.clear();
+    }
+
+    fn buffer(&mut self, which: usize) -> &mut SharedBuffer {
+        &mut self.buffers[which]
+    }
+}
+
+/// Pipeline layout and the descriptor sets, one per slot.
 struct Layout {
     device: Arc<Device>,
     set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     pool: vk::DescriptorPool,
-    set: vk::DescriptorSet,
+    sets: Vec<vk::DescriptorSet>,
 }
 
 impl Drop for Layout {
     fn drop(&mut self) {
         let device = &self.device.raw;
         unsafe {
-            // Frees the descriptor set too.
+            // Frees the descriptor sets too.
             device.destroy_descriptor_pool(self.pool, None);
             device.destroy_pipeline_layout(self.pipeline_layout, None);
             device.destroy_descriptor_set_layout(self.set_layout, None);
@@ -1035,7 +1265,7 @@ impl Layout {
             set_layout: vk::DescriptorSetLayout::null(),
             pipeline_layout: vk::PipelineLayout::null(),
             pool: vk::DescriptorPool::null(),
-            set: vk::DescriptorSet::null(),
+            sets: Vec::new(),
         };
         let raw = &device.raw;
         let kind = vk::DescriptorType::STORAGE_BUFFER;
@@ -1063,44 +1293,44 @@ impl Layout {
 
         let sizes = [vk::DescriptorPoolSize::default()
             .ty(kind)
-            .descriptor_count(N_BUFFERS as u32)];
+            .descriptor_count((N_SLOTS * N_BUFFERS) as u32)];
         let info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(1)
+            .max_sets(N_SLOTS as u32)
             .pool_sizes(&sizes);
         layout.pool =
             unsafe { raw.create_descriptor_pool(&info, None) }.context("vkCreateDescriptorPool")?;
+        let set_layouts = [layout.set_layout; N_SLOTS];
         let info = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(layout.pool)
             .set_layouts(&set_layouts);
-        layout.set =
-            unsafe { raw.allocate_descriptor_sets(&info) }.context("vkAllocateDescriptorSets")?[0];
+        layout.sets =
+            unsafe { raw.allocate_descriptor_sets(&info) }.context("vkAllocateDescriptorSets")?;
         Ok(layout)
     }
 
-    /// Points the descriptor set at `buffers`. The device must be idle.
-    fn bind(&self, device: &Device, buffers: &Buffers) {
-        // In the order of the bindings in the shader.
-        let infos = [
-            &buffers.echoes,
-            &buffers.pixels,
-            &buffers.tile_pulses,
-            &buffers.kernel,
-            &buffers.sums,
-            &buffers.tile_beams,
-            &buffers.pulse_ranges,
-        ]
-        .map(|buffer| {
-            [vk::DescriptorBufferInfo::default()
-                .buffer(buffer.handle())
-                .range(vk::WHOLE_SIZE)]
-        });
-        let writes: [_; N_BUFFERS] = std::array::from_fn(|i| {
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.set)
-                .dst_binding(i as u32)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&infos[i])
-        });
+    /// Points the descriptor set of `slot` at its buffers. The device must be idle.
+    fn bind(&self, device: &Device, slot: &Slot, kernel: &SharedBuffer) {
+        let bound: Vec<(u32, [vk::DescriptorBufferInfo; 1])> = BINDINGS
+            .into_iter()
+            .zip(&slot.buffers)
+            .chain([(KERNEL_BINDING, kernel)])
+            .map(|(binding, buffer)| {
+                let info = vk::DescriptorBufferInfo::default()
+                    .buffer(buffer.handle())
+                    .range(vk::WHOLE_SIZE);
+                (binding, [info])
+            })
+            .collect();
+        let writes: Vec<_> = bound
+            .iter()
+            .map(|(binding, info)| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(slot.set)
+                    .dst_binding(*binding)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(info)
+            })
+            .collect();
         unsafe { device.raw.update_descriptor_sets(&writes, &[]) };
     }
 
@@ -1108,6 +1338,7 @@ impl Layout {
         &self,
         commands: vk::CommandBuffer,
         pipeline: &Pipeline,
+        set: vk::DescriptorSet,
         push: &Push<T>,
         groups: u32,
     ) {
@@ -1124,7 +1355,7 @@ impl Layout {
                 compute,
                 self.pipeline_layout,
                 0,
-                &[self.set],
+                &[set],
                 &[],
             );
             device.cmd_push_constants(
@@ -1151,21 +1382,22 @@ impl Drop for Pipeline {
 }
 
 impl Pipeline {
-    /// `constants` are the shader's specialisation constants 0, 1, ...
     fn new(
         device: &Arc<Device>,
         layout: &Layout,
         spirv: &[u8],
-        constants: [u32; 4],
+        constants: &Constants,
     ) -> Result<Self> {
         let code = ash::util::read_spv(&mut std::io::Cursor::new(spirv))
             .map_err(|e| VulkanError::Unsupported(format!("bad shader binary: {e}")))?;
-        let entries: [_; 4] = std::array::from_fn(|i| {
-            vk::SpecializationMapEntry::default()
-                .constant_id(i as u32)
-                .offset(4 * i as u32)
-                .size(4)
-        });
+        let entries: Vec<_> = (0..constants.len() as u32)
+            .map(|i| {
+                vk::SpecializationMapEntry::default()
+                    .constant_id(i)
+                    .offset(4 * i)
+                    .size(4)
+            })
+            .collect();
         let constants: Vec<u8> = constants.iter().flat_map(|c| c.to_ne_bytes()).collect();
         let specialization = vk::SpecializationInfo::default()
             .map_entries(&entries)
@@ -1303,6 +1535,7 @@ mod tests {
             centre: Vec3::ZERO,
             n_pixels,
             pulses,
+            inner: 0..0,
         };
         let parts = [part(5, 0..1), part(5, 0..2), part(5, 0..3)];
         let block = parts_of_block(&parts, &(7..12));

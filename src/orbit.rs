@@ -6,6 +6,8 @@
 
 use std::fmt;
 
+use rayon::prelude::*;
+
 use crate::geometry::{Trajectory, Vec3};
 
 /// Platform state at one time.
@@ -63,6 +65,74 @@ const NODES: usize = 4;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Orbit {
     vectors: Vec<StateVector>,
+}
+
+/// Position and velocity over time.
+pub trait Ephemeris: Sync {
+    /// Interval covered, s.
+    fn span(&self) -> (f64, f64);
+    fn state(&self, time: f64) -> Result<StateVector, OrbitError>;
+}
+
+impl Ephemeris for Orbit {
+    fn span(&self) -> (f64, f64) {
+        (self.start(), self.end())
+    }
+
+    fn state(&self, time: f64) -> Result<StateVector, OrbitError> {
+        Self::state(self, time)
+    }
+}
+
+/// Spacing of the states in a [`DenseOrbit`], s.
+const DENSE_STEP: f64 = 1e-3;
+
+/// States every millisecond, for quick lookups: linear interpolation between them is
+/// 1e-6 m off, by an acceleration of 8 m/s². This is for finding times and pulses, not
+/// for phases.
+#[derive(Debug, Clone)]
+pub struct DenseOrbit<'a> {
+    orbit: &'a Orbit,
+    start: f64,
+    states: Vec<StateVector>,
+}
+
+impl<'a> DenseOrbit<'a> {
+    /// Tabulates the part of `orbit` between two times. Outside it, states are still
+    /// found, but slowly.
+    pub fn new(orbit: &'a Orbit, from: f64, to: f64) -> Result<Self, OrbitError> {
+        let (from, to) = (from.max(orbit.start()), to.min(orbit.end()));
+        let steps = ((to - from) / DENSE_STEP).max(0.0) as usize;
+        Ok(Self {
+            orbit,
+            start: from,
+            states: (0..=steps)
+                .into_par_iter()
+                .map(|i| orbit.state((from + i as f64 * DENSE_STEP).min(orbit.end())))
+                .collect::<Result<_, _>>()?,
+        })
+    }
+}
+
+impl Ephemeris for DenseOrbit<'_> {
+    fn span(&self) -> (f64, f64) {
+        self.orbit.span()
+    }
+
+    fn state(&self, time: f64) -> Result<StateVector, OrbitError> {
+        let index = (time - self.start) / DENSE_STEP;
+        if index >= 0.0
+            && let Some([a, b]) = self.states.get(index as usize..index as usize + 2)
+        {
+            let share = index - index.floor();
+            return Ok(StateVector {
+                time,
+                position: a.position + (b.position - a.position) * share,
+                velocity: a.velocity + (b.velocity - a.velocity) * share,
+            });
+        }
+        self.orbit.state(time)
+    }
 }
 
 impl Orbit {
@@ -230,17 +300,23 @@ impl Ellipsoid {
         let b = a * (1.0 - self.flattening);
         let axis_distance = p.x.hypot(p.y);
         // Bowring's formula, iterated on the parametric latitude.
-        let mut parametric = (p.z * a).atan2(axis_distance * b);
-        let mut latitude = 0.0;
+        // Angles are kept as (sine, cosine), which takes no trigonometry.
+        let normalised = |y: f64, x: f64| {
+            let length = (y * y + x * x).sqrt();
+            (y / length, x / length)
+        };
+        let mut parametric = normalised(p.z * a, axis_distance * b);
+        let (mut sin, mut cos) = (0.0, 1.0);
         for _ in 0..5 {
-            let (sin, cos) = parametric.sin_cos();
-            latitude = (p.z + e2 / (1.0 - e2) * b * sin.powi(3))
-                .atan2(axis_distance - e2 * a * cos.powi(3));
-            parametric = ((1.0 - self.flattening) * latitude.sin()).atan2(latitude.cos());
+            let (s, c) = parametric;
+            (sin, cos) = normalised(
+                p.z + e2 / (1.0 - e2) * b * (s * s * s),
+                axis_distance - e2 * a * (c * c * c),
+            );
+            parametric = normalised((1.0 - self.flattening) * sin, cos);
         }
-        let (sin, cos) = latitude.sin_cos();
         Geodetic {
-            latitude,
+            latitude: sin.atan2(cos),
             longitude: p.y.atan2(p.x),
             // Well conditioned at all latitudes, the poles included.
             height: axis_distance * cos + p.z * sin - a * (1.0 - e2 * sin * sin).sqrt(),
@@ -331,6 +407,21 @@ mod tests {
             Err(OrbitError::NotIncreasing(1))
         );
         assert_eq!(orbit.trajectory(&[1.0, 2.0]).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn dense_orbits_are_the_same_but_for_rounding() {
+        let orbit = Orbit::new((-3..=3).map(|i| circular(10.0 * f64::from(i))).collect()).unwrap();
+        let dense = DenseOrbit::new(&orbit, -1.0, 2.0).unwrap();
+        assert_eq!(dense.span(), (-30.0, 30.0));
+        for i in 0..2000 {
+            // Also outside the table.
+            let t = -2.0 + 2.5e-3 * f64::from(i) + 1.234e-4;
+            let (a, b) = (dense.state(t).unwrap(), orbit.state(t).unwrap());
+            assert!(a.position.distance(b.position) < 2e-6);
+            assert!(a.velocity.distance(b.velocity) < 1e-6);
+        }
+        assert!(dense.state(31.0).is_err());
     }
 
     #[test]

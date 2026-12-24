@@ -26,6 +26,28 @@ layout(constant_id = 1) const uint TAPS = 32;
 layout(constant_id = 2) const uint PHASES = 512;
 // Whether to select and weight pulses by the azimuth beam.
 layout(constant_id = 3) const bool BEAM = false;
+// Whether the weight varies inside the beam.
+layout(constant_id = 4) const bool TAPER = false;
+// Whether to compute the kernel from the polynomials below, for up to 8 taps, instead
+// of taking it from the table.
+layout(constant_id = 5) const bool POLYNOMIAL = false;
+
+// With u = fraction - 1/2, the weights of tap k and its mirror image TAPS - 1 - k are
+// E(u) + O(u) and E(u) - O(u), where E = Σ EVENp[k] u^2p and O = u Σ ODDp[k] u^2p.
+#define COEFFICIENTS(name, a, b, c, d)                      \
+    layout(constant_id = a) const float name##_0 = 0.0;     \
+    layout(constant_id = b) const float name##_1 = 0.0;     \
+    layout(constant_id = c) const float name##_2 = 0.0;     \
+    layout(constant_id = d) const float name##_3 = 0.0;     \
+    const vec4 name = vec4(name##_0, name##_1, name##_2, name##_3);
+COEFFICIENTS(EVEN0, 6, 7, 8, 9)
+COEFFICIENTS(EVEN1, 10, 11, 12, 13)
+COEFFICIENTS(EVEN2, 14, 15, 16, 17)
+COEFFICIENTS(EVEN3, 18, 19, 20, 21)
+COEFFICIENTS(ODD0, 22, 23, 24, 25)
+COEFFICIENTS(ODD1, 26, 27, 28, 29)
+COEFFICIENTS(ODD2, 30, 31, 32, 33)
+COEFFICIENTS(ODD3, 34, 35, 36, 37)
 
 struct Pixel {
     // Position relative to the centre of its tile, m.
@@ -66,8 +88,10 @@ layout(std430, binding = 3) readonly buffer Kernel { vec2 kernel[]; };
 layout(std430, binding = 4) buffer Sums { VEC4 sums[]; };
 // The next two are used only if BEAM. Laid out like tile_pulses.
 layout(std430, binding = 5) readonly buffer TileBeams { TileBeam tile_beams[]; };
-// First and end of the pulses to use for each tile. Entries of others are garbage.
-layout(std430, binding = 6) readonly buffer PulseRanges { uvec2 pulse_ranges[]; };
+// For each tile, first and end of the pulses to use, then first and end of those that
+// have the whole tile inside the beam. The entries of tile_pulses are garbage outside
+// the former, and those of tile_beams, unless TAPER, also within the latter.
+layout(std430, binding = 6) readonly buffer PulseRanges { uvec4 pulse_ranges[]; };
 
 layout(push_constant) uniform Push {
     REAL cycles_per_metre;  // 2 / wavelength
@@ -123,25 +147,33 @@ void main() {
 
     uint begin = pc.first_pulse;
     uint end = begin + pc.n_pulses;
+    // Without a taper all pulses but some at the ends have weight 1. Skipping their
+    // tile_beams saves a memory access per pulse.
+    uint inner_begin = 0;
+    uint inner_end = 0;
     if (BEAM) {
-        uvec2 used = pulse_ranges[pixel.tile];
+        uvec4 used = pulse_ranges[pixel.tile];
         begin = max(begin, used.x);
         end = min(end, used.y);
+        inner_begin = used.z;
+        inner_end = used.w;
     }
 
     VEC4 sum = VEC4(0.0);
     for (uint n = begin; n < end; ++n) {
         REAL weight = REAL(1.0);
-        if (BEAM) {
+        if (BEAM && (TAPER || n < inner_begin || n >= inner_end)) {
             TileBeam b = tile_beams[row + n];
             REAL q = abs(b.offset + dot(VEC3(b.gx, b.gy, b.gz), delta));
             REAL covered = (REAL(0.5) - q) * b.edge + REAL(0.5);
             if (!(covered > REAL(0.0))) {
                 continue;
             }
-            REAL cosine = cis_cycles(min(q, REAL(0.5))).x;
-            weight = min(covered, REAL(1.0))
-                * (REAL(1.0) - REAL(pc.taper) * (REAL(1.0) - cosine));
+            weight = min(covered, REAL(1.0));
+            if (TAPER) {
+                REAL cosine = cis_cycles(min(q, REAL(0.5))).x;
+                weight *= REAL(1.0) - REAL(pc.taper) * (REAL(1.0) - cosine);
+            }
         }
         TilePulse t = tile_pulses[row + n];
 
@@ -157,15 +189,35 @@ void main() {
         if (first < 0 || first + int(TAPS) > int(pc.samples_per_pulse)) {
             continue;
         }
-        REAL phase = (position - whole) * REAL(PHASES);
-        uint kernel_row = min(uint(phase), PHASES - 1);
-        REAL blend = phase - REAL(kernel_row);
-        uint k0 = kernel_row * TAPS;
         uint e0 = n * pc.samples_per_pulse + uint(first);
         VEC2 echo = VEC2(0.0);
-        for (uint k = 0; k < TAPS; ++k) {
-            vec2 w = kernel[k0 + k];
-            echo += (REAL(w.x) + blend * REAL(w.y)) * VEC2(echoes[e0 + k]);
+        if (POLYNOMIAL) {
+            float u = float(position - whole) - 0.5;
+            float v = u * u;
+            vec4 even = EVEN0 + v * (EVEN1 + v * (EVEN2 + v * EVEN3));
+            vec4 odd = u * (ODD0 + v * (ODD1 + v * (ODD2 + v * ODD3)));
+            vec4 near = even + odd;
+            vec4 far = even - odd;
+            vec2 sum = near.x * echoes[e0] + far.x * echoes[e0 + TAPS - 1];
+            if (TAPS > 2) {
+                sum += near.y * echoes[e0 + 1] + far.y * echoes[e0 + TAPS - 2];
+            }
+            if (TAPS > 4) {
+                sum += near.z * echoes[e0 + 2] + far.z * echoes[e0 + TAPS - 3];
+            }
+            if (TAPS > 6) {
+                sum += near.w * echoes[e0 + 3] + far.w * echoes[e0 + TAPS - 4];
+            }
+            echo = VEC2(sum);
+        } else {
+            REAL phase = (position - whole) * REAL(PHASES);
+            uint kernel_row = min(uint(phase), PHASES - 1);
+            REAL blend = phase - REAL(kernel_row);
+            uint k0 = kernel_row * TAPS;
+            for (uint k = 0; k < TAPS; ++k) {
+                vec2 w = kernel[k0 + k];
+                echo += (REAL(w.x) + blend * REAL(w.y)) * VEC2(echoes[e0 + k]);
+            }
         }
 
         VEC2 c = cis_cycles(t.cycles0 + fract(dr * pc.cycles_per_metre));

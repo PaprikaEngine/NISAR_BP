@@ -263,6 +263,7 @@ fn has_extension(available: &[vk::ExtensionProperties], name: &std::ffi::CStr) -
 pub(crate) struct Device {
     pub raw: ash::Device,
     pub info: DeviceInfo,
+    physical: vk::PhysicalDevice,
     pub limits: vk::PhysicalDeviceLimits,
     pub max_allocation: u64,
     pub queue: vk::Queue,
@@ -329,12 +330,70 @@ impl Device {
             queue: unsafe { raw.get_device_queue(queue_family, 0) },
             raw,
             info,
+            physical,
             limits,
             max_allocation: maintenance3.max_memory_allocation_size,
             queue_family,
             memory,
             _instance: instance,
         }))
+    }
+
+    /// Driver, and the limits and kinds of memory that matter here.
+    pub fn describe(&self) -> String {
+        let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
+        let mut driver = vk::PhysicalDeviceDriverProperties::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup);
+        if self.info.api_version >= vk::API_VERSION_1_2 {
+            properties = properties.push_next(&mut driver);
+        }
+        unsafe {
+            let instance = &self._instance.raw;
+            instance.get_physical_device_properties2(self.physical, &mut properties);
+        }
+        let version = properties.properties.driver_version;
+        let l = &self.limits;
+        type Text<'a> = std::result::Result<&'a std::ffi::CStr, std::ffi::FromBytesUntilNulError>;
+        let text = |s: Text| s.map_or(String::new(), |s| s.to_string_lossy().into_owned());
+        let mib = |bytes: u64| bytes >> 20;
+        let mut lines = vec![
+            format!(
+                "driver: {} {} ({version:#x})",
+                text(driver.driver_name_as_c_str()),
+                text(driver.driver_info_as_c_str())
+            ),
+            format!(
+                "work groups: up to {:?}, {} invocations; {} per dispatch; subgroups of {}",
+                l.max_compute_work_group_size,
+                l.max_compute_work_group_invocations,
+                l.max_compute_work_group_count[0],
+                subgroup.subgroup_size
+            ),
+            format!(
+                "storage buffers: {} per stage, up to {} MiB; allocations up to {} MiB; {}",
+                l.max_per_stage_descriptor_storage_buffers,
+                mib(l.max_storage_buffer_range.into()),
+                mib(self.max_allocation),
+                if self.is_unified() {
+                    "memory shared with the CPU"
+                } else {
+                    "memory behind a bus, staged copies"
+                }
+            ),
+        ];
+        for (i, heap) in self.memory.memory_heaps_as_slice().iter().enumerate() {
+            let types = self.memory.memory_types_as_slice().iter();
+            let kinds: Vec<String> = types
+                .filter(|t| t.heap_index as usize == i)
+                .map(|t| format!("{:?}", t.property_flags))
+                .collect();
+            lines.push(format!(
+                "heap {i}: {} MiB; {}",
+                mib(heap.size),
+                kinds.join(", ")
+            ));
+        }
+        lines.join("\n")
     }
 
     /// Whether CPU and GPU share their memory, so staging copies are pointless.
@@ -369,6 +428,11 @@ struct Buffer {
     mapped: Option<*mut u8>,
     size: u64,
 }
+
+// SAFETY: the mapping belongs to the buffer and stays valid on any thread. Vulkan
+// demands no particular thread, only that access is synchronised, for which `&mut` and
+// moving are enough.
+unsafe impl Send for Buffer {}
 
 impl Drop for Buffer {
     fn drop(&mut self) {
@@ -487,6 +551,23 @@ impl SharedBuffer {
             staging: Some(staging),
             transfer,
         })
+    }
+
+    /// Makes `buffer` one of at least `size` bytes, keeping it if it already is. The
+    /// device must not be using it.
+    pub fn ensure(
+        buffer: &mut Option<Self>,
+        device: &Arc<Device>,
+        size: usize,
+        transfer: Transfer,
+        force_staging: bool,
+    ) -> Result<()> {
+        if buffer.as_ref().is_none_or(|b| b.storage.size < size as u64) {
+            // Frees the old one first.
+            *buffer = None;
+            *buffer = Some(Self::new(device, size as u64, transfer, force_staging)?);
+        }
+        Ok(())
     }
 
     pub fn handle(&self) -> vk::Buffer {

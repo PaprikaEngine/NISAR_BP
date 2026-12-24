@@ -27,7 +27,8 @@ nisar-bp focus --input L0B.h5 --rslc RSLC.h5 --box 30.715,130.975,30.745,131.01 
     --spacing 0.00005 --dem dem.tif --geoid geoid.tif --output geo
 ```
 
-The outputs are `.c64` (complex `f32`), `.coverage`, `.txt` (parameters) and `.png`.
+The outputs are `.c64` (complex `f32`), `.coverage`, `.txt` (parameters) and `.png`. While
+it runs there is also `.progress`; `--resume` goes on with such an image.
 Without `--rslc` the orbit and attitude in the L0B product are used, and the range
 delay, which that product does not contain, is missing: +52 m in range here.
 
@@ -123,15 +124,9 @@ Vulkan `f32` on lavapipe against the CPU in `f64`, on two real patches:
 
 ### Speed
 
-12 threads, all steps included, about 6200 pulses per pixel:
-
-| | Pixel-pulses per second | 512 x 512 pixels |
-|---|---|---|
-| CPU | 5.5e7 to 6.4e7 | 33 s |
-| Vulkan on lavapipe (a CPU too) | 9e7 | 19 s |
-
-The RSLC's 25840 x 26375 pixels would take about 20 h on this CPU. A real GPU was
-not tried.
+See [performance.md](performance.md). The figures on this page were made with the
+interpolation by 32 taps, the default at that time. With the present default, `2x6`, the
+comparison with the RSLC gives the same coherence, phase and offsets in the harbour.
 
 ## What real data required
 

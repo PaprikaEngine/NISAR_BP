@@ -11,7 +11,7 @@
 
 use crate::{
     geometry::Vec3,
-    orbit::{Geodetic, Orbit, OrbitError, WGS84},
+    orbit::{Ephemeris, Geodetic, Orbit, OrbitError, StateVector, WGS84},
 };
 
 /// Side of the track the radar looks to.
@@ -56,76 +56,166 @@ pub fn locate(
     side: LookSide,
     ground: &dyn Heights,
 ) -> Option<Vec3> {
-    let down = -position;
-    let down = (down - axis * down.dot(axis)).normalized();
-    let left = velocity.cross(down);
-    let outward = axis.cross(down);
-    let same = outward.dot(left) > 0.0;
-    let outward = if same == (side == LookSide::Left) {
-        outward
-    } else {
-        -outward
-    };
-    let along = axis * (sine * range);
-    let radius = range * (1.0 - sine * sine).sqrt();
-    let point = |look: f64| position + along + (down * look.cos() + outward * look.sin()) * radius;
+    let cone = Cone::new(position, velocity, (axis, sine), range, side);
+    let look = cone.search(ground)?;
+    Some(cone.point(look))
+}
 
-    // Between nadir and the horizon, height grows with the look angle.
-    let above = |x: Vec3, height: f64| WGS84.to_geodetic(x).height - height;
-    let look_at_height = |height: f64| {
-        let (mut low, mut high) = (0.0, std::f64::consts::FRAC_PI_2);
-        if above(point(low), height) > 0.0 || above(point(high), height) < 0.0 {
+/// The points at some range and angle from the axis, by look angle: the angle around the
+/// axis, from the direction towards the centre of the Earth.
+struct Cone {
+    apex: Vec3,
+    down: Vec3,
+    outward: Vec3,
+    radius: f64,
+}
+
+impl Cone {
+    fn new(
+        position: Vec3,
+        velocity: Vec3,
+        (axis, sine): (Vec3, f64),
+        range: f64,
+        side: LookSide,
+    ) -> Self {
+        let down = -position;
+        let down = (down - axis * down.dot(axis)).normalized();
+        let left = velocity.cross(down);
+        let outward = axis.cross(down);
+        let same = outward.dot(left) > 0.0;
+        let outward = if same == (side == LookSide::Left) {
+            outward
+        } else {
+            -outward
+        };
+        Self {
+            apex: position + axis * (sine * range),
+            down,
+            outward,
+            radius: range * (1.0 - sine * sine).sqrt(),
+        }
+    }
+
+    fn point(&self, look: f64) -> Vec3 {
+        let (sin, cos) = look.sin_cos();
+        self.apex + (self.down * cos + self.outward * sin) * self.radius
+    }
+
+    /// Look angle of a point on the ground, found from one that should be close: that of
+    /// a neighbour. `None` if it is not found within a few steps.
+    fn refine(&self, guess: f64, ground: &dyn Heights) -> Option<f64> {
+        /// Largest step that still is a refinement, rad: some 10 km.
+        const NEAR: f64 = 0.01;
+        let mut look = guess;
+        let mut last: Option<(f64, f64)> = None;
+        for _ in 0..12 {
+            let (sin, cos) = look.sin_cos();
+            let x = self.apex + (self.down * cos + self.outward * sin) * self.radius;
+            let g = WGS84.to_geodetic(x);
+            let f = g.height - ground.height(g.latitude, g.longitude);
+            if f.abs() < HEIGHT_TOLERANCE {
+                return Some(look);
+            }
+            let slope = match last {
+                Some((l, h)) if l != look => (f - h) / (look - l),
+                // Of level ground.
+                _ => (self.outward * cos - self.down * sin).dot(g.up()) * self.radius,
+            };
+            last = Some((look, f));
+            look -= f / slope;
+            if look.is_nan() || (look - guess).abs() > NEAR {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Look angle of a point on the ground, wherever it is.
+    fn search(&self, ground: &dyn Heights) -> Option<f64> {
+        let point = |look: f64| self.point(look);
+
+        // Between nadir and the horizon, height grows with the look angle.
+        let above = |x: Vec3, height: f64| WGS84.to_geodetic(x).height - height;
+        let look_at_height = |height: f64| {
+            let (mut low, mut high) = (0.0, std::f64::consts::FRAC_PI_2);
+            if above(point(low), height) > 0.0 || above(point(high), height) < 0.0 {
+                return None;
+            }
+            // Only a bracket for what follows, so a few steps are enough.
+            for _ in 0..20 {
+                let middle = 0.5 * (low + high);
+                if above(point(middle), height) > 0.0 {
+                    high = middle;
+                } else {
+                    low = middle;
+                }
+            }
+            Some((low, high))
+        };
+        let clearance = |look: f64| {
+            let g = WGS84.to_geodetic(point(look));
+            g.height - ground.height(g.latitude, g.longitude)
+        };
+        let mut low = look_at_height(LOWEST)?.0;
+        let mut high =
+            look_at_height(HIGHEST).map_or(std::f64::consts::FRAC_PI_2, |(_, high)| high);
+        // Regula falsi (Illinois), falling back on bisection when it is slow.
+        let (mut f_low, mut f_high) = (clearance(low), clearance(high));
+        if !(f_low <= 0.0 && f_high >= 0.0) {
             return None;
         }
-        // Only a bracket for what follows, so a few steps are enough.
-        for _ in 0..20 {
-            let middle = 0.5 * (low + high);
-            if above(point(middle), height) > 0.0 {
-                high = middle;
+        let mut kept = 0;
+        for i in 0..200 {
+            let step = if i % 8 == 7 {
+                0.5
             } else {
-                low = middle;
+                f_low / (f_low - f_high)
+            };
+            let middle = low + (high - low) * step;
+            let f = clearance(middle);
+            if f.abs() < HEIGHT_TOLERANCE || high - low < 1e-13 {
+                return Some(middle);
+            }
+            if f > 0.0 {
+                (high, f_high) = (middle, f);
+                if kept == 1 {
+                    f_low *= 0.5;
+                }
+                kept = 1;
+            } else {
+                (low, f_low) = (middle, f);
+                if kept == -1 {
+                    f_high *= 0.5;
+                }
+                kept = -1;
             }
         }
-        Some((low, high))
-    };
-    let clearance = |look: f64| {
-        let g = WGS84.to_geodetic(point(look));
-        g.height - ground.height(g.latitude, g.longitude)
-    };
-    let mut low = look_at_height(LOWEST)?.0;
-    let mut high = look_at_height(HIGHEST).map_or(std::f64::consts::FRAC_PI_2, |(_, high)| high);
-    // Regula falsi (Illinois), falling back on bisection when it is slow.
-    let (mut f_low, mut f_high) = (clearance(low), clearance(high));
-    if !(f_low <= 0.0 && f_high >= 0.0) {
-        return None;
+        None
     }
-    let mut kept = 0;
-    for i in 0..200 {
-        let step = if i % 8 == 7 {
-            0.5
-        } else {
-            f_low / (f_low - f_high)
-        };
-        let middle = low + (high - low) * step;
-        let f = clearance(middle);
-        if f.abs() < HEIGHT_TOLERANCE || high - low < 1e-13 {
-            return Some(point(middle));
-        }
-        if f > 0.0 {
-            (high, f_high) = (middle, f);
-            if kept == 1 {
-                f_low *= 0.5;
-            }
-            kept = 1;
-        } else {
-            (low, f_low) = (middle, f);
-            if kept == -1 {
-                f_high *= 0.5;
-            }
-            kept = -1;
-        }
-    }
-    None
+}
+
+/// [`locate_zero_doppler`] for several ranges, in order. Much faster if these are close
+/// to each other, as the search for each point starts from the one before. In layover,
+/// where several points are at the same range, it may give another one of them.
+pub fn locate_zero_doppler_line(
+    orbit: &impl Ephemeris,
+    time: f64,
+    ranges: impl IntoIterator<Item = f64>,
+    side: LookSide,
+    ground: &dyn Heights,
+) -> Result<Vec<Option<Vec3>>, OrbitError> {
+    let StateVector {
+        position, velocity, ..
+    } = orbit.state(time)?;
+    let axis = velocity.normalized();
+    let mut last = None;
+    let points = ranges.into_iter().map(|range| {
+        let cone = Cone::new(position, velocity, (axis, 0.0), range, side);
+        let near = last.and_then(|look| cone.refine(look, ground));
+        last = near.or_else(|| cone.search(ground));
+        last.map(|look| cone.point(look))
+    });
+    Ok(points.collect())
 }
 
 /// The point on the ground that is at `range` and at zero Doppler at `time`.
@@ -153,8 +243,14 @@ pub fn locate_zero_doppler(
 /// Doppler frequency of `x` is then `2 |v| sine / λ`. Starts looking at `guess`.
 ///
 /// An error if that is outside the orbit or cannot be found.
-pub fn time_at_sine(orbit: &Orbit, x: Vec3, sine: f64, guess: f64) -> Result<f64, OrbitError> {
-    let mut time = guess.clamp(orbit.start(), orbit.end());
+pub fn time_at_sine(
+    orbit: &impl Ephemeris,
+    x: Vec3,
+    sine: f64,
+    guess: f64,
+) -> Result<f64, OrbitError> {
+    let (start, end) = orbit.span();
+    let mut time = guess.clamp(start, end);
     for _ in 0..50 {
         let state = orbit.state(time)?;
         let line_of_sight = x - state.position;
@@ -169,21 +265,17 @@ pub fn time_at_sine(orbit: &Orbit, x: Vec3, sine: f64, guess: f64) -> Result<f64
         }
         // May pass the ends of the orbit once, but not stay there.
         let next = time - step;
-        let clamped = next.clamp(orbit.start(), orbit.end());
+        let clamped = next.clamp(start, end);
         if clamped == time {
             return Err(OrbitError::OutOfRange {
                 time: next,
-                start: orbit.start(),
-                end: orbit.end(),
+                start,
+                end,
             });
         }
         time = clamped;
     }
-    Err(OrbitError::OutOfRange {
-        time,
-        start: orbit.start(),
-        end: orbit.end(),
-    })
+    Err(OrbitError::OutOfRange { time, start, end })
 }
 
 /// One-way range delay of the dry atmosphere, m, for a line of sight from `x`
@@ -301,6 +393,30 @@ mod tests {
                     let x = locate_zero_doppler(&orbit, time, range, side, ground);
                     let x = x.unwrap().unwrap();
                     assert!((x - state.position).dot(axis).abs() < 1e-6);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lines_are_located_as_single_points_are() {
+        let orbit = orbit();
+        for ground in [&ConstantHeight(31.0) as &dyn Heights, &Hills] {
+            // 500 km is out of reach; then a jump from near to far range.
+            let ranges = || {
+                let near = (0..300).map(|i| 900e3 + 6.0 * f64::from(i));
+                [500e3].into_iter().chain(near).chain([1040e3, 1040.1e3])
+            };
+            let line = locate_zero_doppler_line(&orbit, 1.0, ranges(), LookSide::Left, ground);
+            let line = line.unwrap();
+            assert_eq!(line.len(), 303);
+            for (found, range) in line.into_iter().zip(ranges()) {
+                let alone = locate_zero_doppler(&orbit, 1.0, range, LookSide::Left, ground);
+                match (found, alone.unwrap()) {
+                    (None, None) => assert_eq!(range, 500e3),
+                    // The slopes are gentle enough for there to be no layover.
+                    (Some(a), Some(b)) => assert!(a.distance(b) < 1e-4),
+                    other => panic!("{other:?}"),
                 }
             }
         }

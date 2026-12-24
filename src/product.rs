@@ -9,12 +9,20 @@
 //! - `NAME.txt`: lines `key = value` that describe both, among them `rows` and
 //!   `columns`;
 //! - `NAME.png`: a picture of the amplitude, see [`quicklook`].
+//!
+//! [`Product`] holds a whole image in memory. [`ProductWriter`] writes one block by
+//! block. Until it is finished there is no `NAME.txt`, without which nothing reads the
+//! image, but a file `NAME.progress` with the description and the blocks done, from which
+//! the work can be resumed.
 
 use std::{
+    collections::BTreeMap,
     fmt::Display,
     fs,
-    io::{self, BufWriter, Write},
+    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
+    ops::Range,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use num_complex::Complex32;
@@ -93,14 +101,9 @@ impl Product {
             out.write_all(&v.im.to_le_bytes())?;
         }
         out.flush()?;
-        let percent = |c: &f32| (100.0 * c).round() as u8;
         let coverage: Vec<u8> = self.coverage.iter().map(percent).collect();
         fs::write(file(name, ".coverage"), coverage)?;
-        let mut description = self.description.clone();
-        description.set("rows", self.rows);
-        description.set("columns", self.columns);
-        description.set("samples", "complex, little-endian f32 pairs, row by row");
-        fs::write(file(name, ".txt"), description.to_text())
+        write_description(name, &self.description, self.rows, self.columns)
     }
 
     /// Reads what [`Self::write`] wrote.
@@ -138,6 +141,234 @@ impl Product {
     }
 }
 
+fn percent(coverage: &f32) -> u8 {
+    (100.0 * coverage).round() as u8
+}
+
+fn write_description(
+    name: &Path,
+    description: &Description,
+    rows: usize,
+    columns: usize,
+) -> io::Result<()> {
+    let mut description = description.clone();
+    description.set("rows", rows);
+    description.set("columns", columns);
+    description.set("samples", "complex, little-endian f32 pairs, row by row");
+    fs::write(file(name, ".txt"), description.to_text())
+}
+
+/// Writes an image block by block, in any order.
+pub struct ProductWriter {
+    name: PathBuf,
+    rows: usize,
+    columns: usize,
+    image: fs::File,
+    coverage: fs::File,
+    progress: fs::File,
+    done: BTreeMap<usize, String>,
+    /// Written, but perhaps not on the disk yet.
+    pending: Vec<usize>,
+    synced: Instant,
+}
+
+/// Longest time between two entries in the progress file, and so the work lost at most.
+const SYNC_INTERVAL: Duration = Duration::from_secs(20);
+
+impl ProductWriter {
+    /// Starts an image, or goes on with one if `resume` is set and there is one.
+    ///
+    /// `task` describes all that determines the image, its division into blocks
+    /// included; an unfinished image of another task is an error. So is any unfinished
+    /// image if `resume` is not set.
+    pub fn new(
+        name: &Path,
+        (rows, columns): (usize, usize),
+        task: &Description,
+        resume: bool,
+    ) -> io::Result<Self> {
+        let path = file(name, ".progress");
+        let mut header = task.clone();
+        header.set("rows", rows);
+        header.set("columns", columns);
+        let header = header.to_text() + "\n";
+        let old = match fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        let mut done = BTreeMap::new();
+        if let Some(text) = &old {
+            if !resume {
+                return Err(invalid(format!(
+                    "{} belongs to an unfinished image; resume it or delete the file",
+                    path.display()
+                )));
+            }
+            let Some(entries) = text.strip_prefix(&header) else {
+                return Err(invalid(format!(
+                    "{} belongs to an image with other parameters",
+                    path.display()
+                )));
+            };
+            // The last line may be incomplete.
+            for line in entries.split_inclusive('\n').filter(|l| l.ends_with('\n')) {
+                let (index, note) = line.trim_end().split_once(' ').unwrap_or((line.trim(), ""));
+                let index = index
+                    .parse()
+                    .map_err(|_| invalid(format!("{} is damaged: {line:?}", path.display())))?;
+                done.insert(index, note.to_string());
+            }
+        } else {
+            match fs::remove_file(file(name, ".txt")) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        let resumed = old.is_some();
+        let open = |extension: &str, bytes: usize| {
+            let mut options = fs::OpenOptions::new();
+            options
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(!resumed);
+            let opened = options.open(file(name, extension))?;
+            // Zero where nothing is written.
+            opened.set_len(bytes as u64)?;
+            Ok::<_, io::Error>(opened)
+        };
+        let n = rows * columns;
+        let (image, coverage) = (open(".c64", 8 * n)?, open(".coverage", n)?);
+        // Written anew, without an incomplete last line.
+        let entries = done.iter().map(|(i, note)| format!("{i} {note}\n"));
+        let mut progress = fs::File::create(&path)?;
+        progress.write_all((header + &entries.collect::<String>()).as_bytes())?;
+        Ok(Self {
+            name: name.into(),
+            rows,
+            columns,
+            image,
+            coverage,
+            progress,
+            done,
+            pending: Vec::new(),
+            synced: Instant::now(),
+        })
+    }
+
+    /// The blocks written, with their notes.
+    pub fn done(&self) -> &BTreeMap<usize, String> {
+        &self.done
+    }
+
+    /// Writes block number `index`, with a one-line note to be found in [`Self::done`].
+    ///
+    /// # Panics
+    /// If the block is not within the image, or the sizes do not fit together.
+    pub fn write(
+        &mut self,
+        index: usize,
+        (rows, columns): (Range<usize>, Range<usize>),
+        image: &[Complex32],
+        coverage: &[f32],
+        note: String,
+    ) -> io::Result<()> {
+        let width = columns.len();
+        assert!(rows.end <= self.rows && columns.end <= self.columns);
+        assert!(image.len() == rows.len() * width && coverage.len() == image.len());
+        let mut bytes = Vec::with_capacity(8 * width);
+        for ((row, image), coverage) in rows.zip(image.chunks(width)).zip(coverage.chunks(width)) {
+            let at = row * self.columns + columns.start;
+            bytes.clear();
+            for v in image {
+                bytes.extend(v.re.to_le_bytes());
+                bytes.extend(v.im.to_le_bytes());
+            }
+            self.image.seek(SeekFrom::Start(8 * at as u64))?;
+            self.image.write_all(&bytes)?;
+            bytes.clear();
+            bytes.extend(coverage.iter().map(percent));
+            self.coverage.seek(SeekFrom::Start(at as u64))?;
+            self.coverage.write_all(&bytes)?;
+        }
+        self.done.insert(index, note.replace('\n', " "));
+        self.pending.push(index);
+        if self.synced.elapsed() > SYNC_INTERVAL {
+            self.sync()?;
+        }
+        Ok(())
+    }
+
+    /// Makes sure that everything is on the disk before saying so.
+    fn sync(&mut self) -> io::Result<()> {
+        self.image.sync_data()?;
+        self.coverage.sync_data()?;
+        for index in self.pending.drain(..) {
+            writeln!(self.progress, "{index} {}", self.done[&index])?;
+        }
+        self.progress.sync_data()?;
+        self.synced = Instant::now();
+        Ok(())
+    }
+
+    /// Writes the picture and the description, which completes the image.
+    pub fn finish(
+        mut self,
+        description: &Description,
+        looks: (usize, usize),
+        flip: (bool, bool),
+    ) -> io::Result<()> {
+        self.sync()?;
+        let picture = file(&self.name, ".png");
+        self.image.seek(SeekFrom::Start(0))?;
+        let mut rows = BufReaderOfRows {
+            file: &mut self.image,
+            bytes: vec![0; 8 * self.columns * looks.0],
+        };
+        let height = self.rows / looks.0;
+        let mut power = Vec::with_capacity(height * (self.columns / looks.1));
+        for _ in 0..height {
+            power.extend(mean_power(&rows.next()?, self.columns, looks.1));
+        }
+        write_picture(&picture, &power, self.columns / looks.1, flip)?;
+        write_description(&self.name, description, self.rows, self.columns)?;
+        fs::remove_file(file(&self.name, ".progress"))
+    }
+}
+
+struct BufReaderOfRows<'a> {
+    file: &'a mut fs::File,
+    bytes: Vec<u8>,
+}
+
+impl BufReaderOfRows<'_> {
+    /// As many rows as fit into `bytes`.
+    fn next(&mut self) -> io::Result<Vec<Complex32>> {
+        self.file.read_exact(&mut self.bytes)?;
+        let value = |b: &[u8; 4]| f32::from_le_bytes(*b);
+        let words = self.bytes.as_chunks::<4>().0.as_chunks::<2>().0.iter();
+        Ok(words
+            .map(|[a, b]| Complex32::new(value(a), value(b)))
+            .collect())
+    }
+}
+
+/// Mean over all rows of `image` and every `looks` columns.
+fn mean_power(image: &[Complex32], columns: usize, looks: usize) -> Vec<f32> {
+    let rows = image.len() / columns;
+    (0..columns / looks)
+        .into_par_iter()
+        .map(|column| {
+            let power: f32 = (0..rows)
+                .flat_map(|r| &image[r * columns + column * looks..][..looks])
+                .map(|v| v.norm_sqr())
+                .sum();
+            power / (rows * looks) as f32
+        })
+        .collect()
+}
+
 /// Writes a grey-scale PNG of the amplitude.
 ///
 /// Each of its pixels is the mean power of `looks` rows and columns. The scale is
@@ -154,12 +385,20 @@ pub fn quicklook(
     flip: (bool, bool),
 ) -> io::Result<()> {
     assert!(columns > 0 && image.len().is_multiple_of(columns) && looks.0 * looks.1 > 0);
-    let (height, width) = (image.len() / columns / looks.0, columns / looks.1);
-    if height == 0 || width == 0 {
+    let rows = image.chunks_exact(columns * looks.0);
+    let power: Vec<f32> = rows
+        .flat_map(|rows| mean_power(rows, columns, looks.1))
+        .collect();
+    write_picture(path, &power, columns / looks.1, flip)
+}
+
+/// Writes the mean power of the pixels of a picture as [`quicklook`] says.
+fn write_picture(path: &Path, power: &[f32], width: usize, flip: (bool, bool)) -> io::Result<()> {
+    if power.is_empty() || width == 0 {
         return Err(invalid("too few pixels for a quicklook".into()));
     }
+    let height = power.len() / width;
     let level: Vec<f32> = (0..height * width)
-        .into_par_iter()
         .map(|i| {
             let (mut row, mut column) = (i / width, i % width);
             if flip.0 {
@@ -168,12 +407,7 @@ pub fn quicklook(
             if flip.1 {
                 column = width - 1 - column;
             }
-            let rows = (row * looks.0..).take(looks.0);
-            let power: f32 = rows
-                .flat_map(|r| &image[r * columns + column * looks.1..][..looks.1])
-                .map(|v| v.norm_sqr())
-                .sum();
-            10.0 * (power / (looks.0 * looks.1) as f32).log10()
+            10.0 * power[row * width + column].log10()
         })
         .collect();
     let mut sorted: Vec<f32> = level.iter().copied().filter(|v| v.is_finite()).collect();
@@ -208,6 +442,66 @@ pub fn quicklook(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unfinished_images_can_be_resumed() {
+        let name = std::env::temp_dir().join(format!("nisar-bp-{}-resumed", std::process::id()));
+        let task = |value| {
+            let mut task = Description::default();
+            task.set("input", value);
+            task
+        };
+        let (rows, columns) = (5, 7);
+        let value = |r: usize, c: usize| Complex32::new(r as f32 + 1.0, c as f32);
+        let write = |writer: &mut ProductWriter, index: usize, r: Range<usize>, c: Range<usize>| {
+            let cells = r.clone().flat_map(|r| c.clone().map(move |c| (r, c)));
+            let image: Vec<_> = cells.map(|(r, c)| value(r, c)).collect();
+            let coverage = vec![0.5; image.len()];
+            let note = format!("block {index}");
+            writer
+                .write(index, (r, c), &image, &coverage, note)
+                .unwrap();
+        };
+        let start =
+            |value, resume| ProductWriter::new(&name, (rows, columns), &task(value), resume);
+        let mut writer = start("a", false).unwrap();
+        write(&mut writer, 3, 3..5, 4..7);
+        write(&mut writer, 0, 0..3, 0..4);
+        writer.sync().unwrap();
+        // Not synchronised, so it counts as lost, like a line cut short.
+        write(&mut writer, 1, 0..3, 4..7);
+        write!(writer.progress, "17").unwrap();
+        drop(writer);
+        assert!(Product::read(&name).is_err());
+        assert!(start("a", false).is_err());
+        assert!(start("b", true).is_err());
+        let mut writer = start("a", true).unwrap();
+        let done: Vec<_> = writer
+            .done()
+            .iter()
+            .map(|(i, n)| (*i, n.as_str()))
+            .collect();
+        assert_eq!(done, [(0, "block 0"), (3, "block 3")]);
+        write(&mut writer, 2, 3..5, 0..4);
+        write(&mut writer, 1, 0..3, 4..7);
+        writer.finish(&task("a"), (2, 2), (false, true)).unwrap();
+        let product = Product::read(&name).unwrap();
+        assert_eq!((product.rows, product.columns), (rows, columns));
+        for (i, v) in product.image.iter().enumerate() {
+            assert_eq!(*v, value(i / columns, i % columns));
+        }
+        assert!(product.coverage.iter().all(|&c| c == 0.5));
+        // The same picture as from memory.
+        let picture = fs::read(file(&name, ".png")).unwrap();
+        product
+            .write_quicklook(&name, (2, 2), (false, true))
+            .unwrap();
+        assert_eq!(picture, fs::read(file(&name, ".png")).unwrap());
+        assert!(!file(&name, ".progress").exists());
+        for extension in [".c64", ".coverage", ".txt", ".png"] {
+            fs::remove_file(file(&name, extension)).unwrap();
+        }
+    }
 
     #[test]
     fn products_survive_the_disk() {

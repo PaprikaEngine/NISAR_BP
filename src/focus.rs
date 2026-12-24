@@ -22,12 +22,22 @@
 //! stretches of range. With varying intervals these are elsewhere in each pulse, and
 //! the neighbours can stand in for what is lost; see [`Balance`].
 //!
+//! # Blocks and pulses
+//!
+//! Neighbouring blocks need largely the same pulses: along the track 512 lines of an
+//! RSLC move an aperture of 6000 pulses by some 640. An [`EchoCache`] keeps the
+//! compressed pulses from block to block, in segments of [`SEGMENT`] pulses. Give it to
+//! [`Focuser::prepare`], which does all the work of the CPU for a block, and go through
+//! blocks along the track. [`Focuser::project`] then back-projects what was prepared, so
+//! the two can run at the same time for different blocks. [`Focuser::focus`] does both
+//! for a single block.
+//!
 //! # Coverage
 //!
 //! [`Block::coverage`] is the share of the processed beam during which the pixel was
 //! recorded. Below 1 the resolution along track is worse in proportion.
 
-use std::{fmt, ops::Range};
+use std::{collections::BTreeMap, fmt, ops::Range};
 
 use num_complex::{Complex32, Complex64};
 use rayon::prelude::*;
@@ -38,13 +48,14 @@ use crate::{
     bp_vulkan::VulkanBackprojector,
     data::{RangeAxis, RangeCompressedData},
     geolocation::{
-        Attitude, Heights, LookSide, dry_troposphere, locate_zero_doppler, time_at_sine,
+        Attitude, Heights, LookSide, dry_troposphere, locate_zero_doppler_line, time_at_sine,
     },
     geometry::{SPEED_OF_LIGHT, Timing, Trajectory, Vec3},
-    interp::SincInterpolator,
-    l0b::{Channel, L0bError},
-    orbit::{Geodetic, Orbit, OrbitError, WGS84},
-    rangecomp::{Compressed, SpectralWindow, compress, compress_equalised},
+    interp::{Interpolation, SincInterpolator},
+    l0b::{Channel, L0bError, ReadOptions, complement},
+    orbit::{DenseOrbit, Ephemeris, Geodetic, Orbit, OrbitError, WGS84},
+    profile::Profile,
+    rangecomp::{Compressed, Compressor, SpectralWindow},
     rslc::{DopplerTable, RadarGrid},
     sim::RangeWindow,
     vulkan::VulkanError,
@@ -161,7 +172,7 @@ pub struct Settings {
     pub troposphere: bool,
     pub timing: Timing,
     pub balance: Balance,
-    pub interpolator: SincInterpolator,
+    pub interpolation: Interpolation,
 }
 
 impl Settings {
@@ -176,7 +187,7 @@ impl Settings {
             troposphere: true,
             timing: Timing::LightTime,
             balance: Balance::default(),
-            interpolator: SincInterpolator::default(),
+            interpolation: Interpolation::DEFAULT,
         }
     }
 }
@@ -215,7 +226,7 @@ impl Grid {
     pub fn pixels(
         &self,
         (rows, columns): (Range<usize>, Range<usize>),
-        orbit: &Orbit,
+        orbit: &impl Ephemeris,
         side: LookSide,
         ground: &dyn Heights,
     ) -> Result<Vec<Vec3>> {
@@ -233,18 +244,28 @@ impl Grid {
                     WGS84.to_ecef(Geodetic::from_degrees(latitude, longitude, height))
                 })
                 .collect()),
-            Self::Radar(g) => (0..n)
-                .into_par_iter()
-                .map(|i| {
-                    let (line, sample) = position(i);
-                    let (time, range) = (g.time(line), g.range(sample));
-                    locate_zero_doppler(orbit, time, range, side, ground)?.ok_or_else(|| {
-                        FocusError::Geometry(format!(
-                            "there is no ground at a range of {range} m, line {line}"
-                        ))
+            Self::Radar(g) => {
+                let lines: Vec<Vec<Vec3>> = rows
+                    .into_par_iter()
+                    .map(|line| {
+                        let ranges = columns.clone().map(|sample| g.range(sample));
+                        let points =
+                            locate_zero_doppler_line(orbit, g.time(line), ranges, side, ground)?;
+                        let points = points.into_iter().zip(columns.clone());
+                        points
+                            .map(|(point, sample)| {
+                                point.ok_or_else(|| {
+                                    let range = g.range(sample);
+                                    FocusError::Geometry(format!(
+                                        "there is no ground at a range of {range} m, line {line}"
+                                    ))
+                                })
+                            })
+                            .collect()
                     })
-                })
-                .collect(),
+                    .collect::<Result<_>>()?;
+                Ok(lines.concat())
+            }
         }
     }
 }
@@ -270,12 +291,81 @@ pub struct Block {
     pub samples: Range<usize>,
     /// Middle of the processed beam at the middle pixel, as Doppler frequency, Hz.
     pub doppler: f64,
+    /// Pixels times pulses back-projected. The Vulkan back-projector counts exactly; the
+    /// CPU gets all pulses read for all pixels, and leaves out the ones not in the beam.
+    pub pixel_pulses: u64,
+    /// Time spent on each stage of [`Focuser::prepare`] and [`Focuser::project`].
+    pub profile: Profile,
+}
+
+/// All that is needed to back-project a block; see [`Focuser::prepare`].
+pub struct Prepared {
+    pixels: Vec<Vec3>,
+    block: Block,
+    /// `None` if there is nothing to be seen.
+    echoes: Option<Echoes>,
 }
 
 /// Range-compressed pulses with their trajectory.
 struct Echoes {
     data: RangeCompressedData,
     trajectory: Trajectory,
+    config: BackprojectionConfig,
+    /// For each pixel, factor for the phase of the atmosphere.
+    phases: Vec<Complex64>,
+}
+
+/// Pulses in a segment of an [`EchoCache`]. A multiple of the 512 of the compressed
+/// chunks of NISAR's files, which are read whole.
+pub const SEGMENT: usize = 512;
+
+/// Compressed and weighted pulses, for a window of range samples.
+#[derive(Default)]
+pub struct EchoCache {
+    /// To read in the first place, even if a block needs less.
+    hint: Option<Range<usize>>,
+    window: Range<usize>,
+    /// Numbers of the pulses with echoes in the window.
+    kept: Vec<usize>,
+    /// For the window.
+    compressor: Option<Compressor>,
+    /// By number of the first pulse over [`SEGMENT`].
+    segments: BTreeMap<usize, Segment>,
+}
+
+/// Some columns of a grid; see [`Focuser::strips`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Strip {
+    pub columns: Range<usize>,
+    /// For [`EchoCache::new`].
+    pub window: Option<Range<usize>>,
+}
+
+/// Those of [`SEGMENT`] pulses that hold echoes.
+struct Segment {
+    /// Position of the first in [`EchoCache::kept`].
+    first: usize,
+    /// Samples per pulse.
+    len: usize,
+    samples: Vec<Complex32>,
+}
+
+impl EchoCache {
+    /// `window` is the range of raw samples that all blocks to come will need. It may be
+    /// too small; the cache then starts anew with a larger one. If `None`, that is
+    /// found out block by block.
+    pub fn new(window: Option<Range<usize>>) -> Self {
+        Self {
+            hint: window,
+            ..Self::default()
+        }
+    }
+
+    /// Bytes held.
+    pub fn bytes(&self) -> usize {
+        let samples = self.segments.values().map(|s| s.samples.capacity());
+        samples.sum::<usize>() * size_of::<Complex32>()
+    }
 }
 
 /// Focuses parts of one channel.
@@ -283,8 +373,15 @@ pub struct Focuser<'a> {
     channel: &'a Channel,
     orbit: &'a Orbit,
     settings: Settings,
+    kernel: SincInterpolator,
+    /// For what need not be exact.
+    dense: DenseOrbit<'a>,
     /// First and last pulse with any echo.
     recorded: (f64, f64),
+    /// Of every pulse, the samples that hold echoes.
+    echo_samples: Vec<Vec<Range<usize>>>,
+    /// Mean interval of all pulses, s.
+    interval: f64,
 }
 
 /// Samples of the beam at which coverage is checked.
@@ -292,7 +389,7 @@ const COVERAGE_STEPS: usize = 32;
 
 impl<'a> Focuser<'a> {
     pub fn new(channel: &'a Channel, orbit: &'a Orbit, settings: Settings) -> Result<Self> {
-        let valid = channel.valid_samples(0..channel.n_pulses())?;
+        let valid = channel.echo_samples(0..channel.n_pulses(), ReadOptions::default())?;
         let used = |ranges: &Vec<Range<usize>>| !ranges.is_empty();
         let ends = (valid.iter().position(used), valid.iter().rposition(used));
         let (Some(first), Some(last)) = ends else {
@@ -311,11 +408,18 @@ impl<'a> Focuser<'a> {
                 needed.1
             )));
         }
+        let times = channel.times();
+        // Apertures of pixels at the edge of the data begin some seconds outside them.
+        let dense = DenseOrbit::new(orbit, recorded.0 - 5.0, recorded.1 + 5.0)?;
         Ok(Self {
             channel,
             orbit,
+            kernel: settings.interpolation.kernel(),
             settings,
+            dense,
             recorded,
+            echo_samples: valid,
+            interval: (times[times.len() - 1] - times[0]) / (times.len() - 1).max(1) as f64,
         })
     }
 
@@ -371,58 +475,140 @@ impl<'a> Focuser<'a> {
     fn aperture(&self, x: Vec3, (centre, time): (f64, f64)) -> Result<(f64, f64)> {
         let half = 0.5 * self.beam_width();
         // The sine decreases as the platform moves on.
-        let first = time_at_sine(self.orbit, x, centre + half, time)?;
-        let last = time_at_sine(self.orbit, x, centre - half, time)?;
+        let first = time_at_sine(&self.dense, x, centre + half, time)?;
+        let last = time_at_sine(&self.dense, x, centre - half, time)?;
         Ok((first, last))
     }
 
     /// Focuses `pixels`, which should be close to each other: the middle of the beam
     /// is that at the middle one, and all pulses needed are held in memory.
     pub fn focus(&self, backend: &Backend, pixels: &[Vec3]) -> Result<Block> {
+        let prepared = self.prepare(&mut EchoCache::default(), pixels.to_vec())?;
+        self.project(backend, prepared)
+    }
+
+    /// Range samples and pulses that `pixels` need.
+    pub fn echoes_needed(&self, pixels: &[Vec3]) -> Result<(Range<usize>, Range<usize>)> {
         let Some(&middle) = pixels.get(pixels.len() / 2) else {
-            return Err(FocusError::Geometry("no pixels".into()));
+            return Ok((0..0, 0..0));
         };
-        let (sine, centre_time) = self.beam_centre(middle)?;
-        let apertures: Vec<(f64, f64)> = pixels
-            .par_iter()
-            .map(|&x| self.aperture(x, (sine, centre_time)))
+        let beam = self.beam_centre(middle)?;
+        let apertures = self.apertures(pixels, beam)?;
+        let atmosphere = self.atmosphere(self.orbit.state(beam.1)?.position, middle);
+        let samples = self.samples(pixels, &apertures, atmosphere)?;
+        Ok((samples, self.pulses(&apertures)))
+    }
+
+    /// Divides the columns of `grid`, to be processed in blocks of `block` pixels a side,
+    /// into strips whose [`EchoCache`] takes no more than about `memory` bytes. Such a
+    /// cache serves all blocks of a strip if they are processed row by row. Strips are at
+    /// least one block wide, whatever that takes.
+    pub fn strips(
+        &self,
+        grid: &Grid,
+        block: usize,
+        side: LookSide,
+        ground: &dyn Heights,
+        memory: usize,
+    ) -> Result<Vec<Strip>> {
+        /// Samples added on both sides, for terrain between the pixels looked at: 200 m.
+        const MARGIN: usize = 32;
+        let (rows, columns) = grid.shape();
+        let part = |i: usize, n: usize| i * block..((i + 1) * block).min(n);
+        // Some rows are enough, as echoes move smoothly from row to row.
+        let row_blocks = rows.div_ceil(block);
+        let step = row_blocks.div_ceil(16);
+        let mut some: Vec<usize> = (0..row_blocks).step_by(step).collect();
+        some.push(row_blocks - 1);
+        // Of each column of blocks, the samples, and the most pulses at a time.
+        let needs: Vec<(Range<usize>, usize)> = (0..columns.div_ceil(block))
+            .into_par_iter()
+            .map(|c| {
+                // Nothing yet: the start is after any end.
+                let none = Range {
+                    start: usize::MAX,
+                    end: 0,
+                };
+                let mut need = (none, 0);
+                for &r in &some {
+                    let (rows, columns) = (part(r, rows), part(c, columns));
+                    let mut pixels = Vec::new();
+                    let ends = |r: &Range<usize>| [r.start, (r.start + r.end) / 2, r.end - 1];
+                    for row in ends(&rows) {
+                        for column in ends(&columns) {
+                            let one = (row..row + 1, column..column + 1);
+                            pixels.extend(grid.pixels(one, &self.dense, side, ground)?);
+                        }
+                    }
+                    let (samples, pulses) = self.echoes_needed(&pixels)?;
+                    if !samples.is_empty() {
+                        need.0 = need.0.start.min(samples.start)..need.0.end.max(samples.end);
+                    }
+                    need.1 = need.1.max(pulses.len());
+                }
+                Ok(need)
+            })
             .collect::<Result<_>>()?;
-        let state = self.orbit.state(centre_time)?;
-        let doppler = 2.0 * state.velocity.norm() * sine / self.wavelength();
-        let delay = |x: Vec3| {
-            if self.settings.troposphere {
-                dry_troposphere(state.position, x)
-            } else {
-                0.0
+        let join = |needs: &[(Range<usize>, usize)]| {
+            let start = needs.iter().map(|n| n.0.start).min().unwrap_or(0);
+            let end = needs.iter().map(|n| n.0.end).max().unwrap_or(0);
+            let pulses = needs.iter().map(|n| n.1).max().unwrap_or(0);
+            let end = (end + MARGIN).min(self.channel.n_samples());
+            (start.min(end).saturating_sub(MARGIN)..end, pulses)
+        };
+        let bytes = |need: &(Range<usize>, usize)| {
+            let samples = need.0.len() * self.settings.interpolation.factor();
+            // Segments at both ends are only partly used.
+            (need.1 + 2 * SEGMENT) * samples * size_of::<Complex32>()
+        };
+        let fits = |width: &usize| {
+            needs
+                .chunks(*width)
+                .all(|part| bytes(&join(part)) <= memory)
+        };
+        let width = (1..=needs.len()).rev().find(fits).unwrap_or(1);
+        let strips = needs.chunks(width).enumerate().map(|(i, part)| {
+            let (window, _) = join(part);
+            Strip {
+                columns: i * width * block..((i + 1) * width * block).min(columns),
+                window: (!window.is_empty()).then_some(window),
             }
-        };
-        let atmosphere = delay(middle);
+        });
+        Ok(strips.collect())
+    }
 
-        let coverage = pixels
-            .par_iter()
-            .zip(&apertures)
-            .map(|(&x, &aperture)| self.coverage(x, aperture, atmosphere))
-            .collect::<Result<Vec<f32>>>()?;
-        let empty = |pulses, samples| Block {
-            image: vec![Complex64::ZERO; pixels.len()],
-            coverage: coverage.clone(),
-            pulses,
-            used_pulses: 0,
-            samples,
-            doppler,
-        };
+    fn apertures(&self, pixels: &[Vec3], beam: (f64, f64)) -> Result<Vec<(f64, f64)>> {
+        let apertures = pixels.par_iter().map(|&x| self.aperture(x, beam));
+        apertures.collect()
+    }
 
-        // Pulses, with a few more on either side.
-        let first = apertures.iter().map(|a| a.0).fold(f64::MAX, f64::min);
-        let last = apertures.iter().map(|a| a.1).fold(f64::MIN, f64::max);
+    /// Delay of the atmosphere from `antenna` to `x`, m.
+    fn atmosphere(&self, antenna: Vec3, x: Vec3) -> f64 {
+        if self.settings.troposphere {
+            dry_troposphere(antenna, x)
+        } else {
+            0.0
+        }
+    }
+
+    /// Pulses during any of the apertures, with a few more on either side.
+    fn pulses(&self, apertures: &[(f64, f64)]) -> Range<usize> {
+        let (first, last) = hull(apertures);
         let times = self.channel.times();
         let begin = times.partition_point(|&t| t < first).saturating_sub(8);
         let end = (times.partition_point(|&t| t <= last) + 8).min(times.len());
-        if begin + 16 >= end || coverage.iter().all(|&c| c == 0.0) {
-            return Ok(empty(begin..begin, 0..0));
-        }
+        begin..end
+    }
 
+    /// Raw samples to read for `pixels`.
+    fn samples(
+        &self,
+        pixels: &[Vec3],
+        apertures: &[(f64, f64)],
+        atmosphere: f64,
+    ) -> Result<Range<usize>> {
         // Ranges, checked at some times for every pixel.
+        let (first, last) = hull(apertures);
         let positions = (0..=16)
             .map(|i| {
                 let t = first + (last - first) * f64::from(i) / 16.0;
@@ -434,58 +620,147 @@ impl<'a> Focuser<'a> {
             .flat_map_iter(|&x| positions.iter().map(move |p| p.distance(x)))
             .fold(|| (f64::MAX, f64::MIN), |(a, b), r| (a.min(r), b.max(r)))
             .reduce(|| (f64::MAX, f64::MIN), |a, b| (a.0.min(b.0), a.1.max(b.1)));
-        let taps = self.channel.chirp()?.replica(self.channel.sample_rate());
-        let taps = taps.samples.len();
-        // The bistatic range is up to 1 m longer; a sample is several metres.
-        let margin = (self.settings.interpolator.taps() + 8) as f64;
+        // The bistatic range is up to 1 m longer; a sample is several metres. The kernel
+        // reaches half its length, and if the samples are made finer first, the ends are
+        // less exact (`rangecomp`).
+        let margin = (Interpolation::REFERENCE.taps() + 8) as f64;
         let index = |range: f64| (range + atmosphere - self.range_of_lag(0)) / self.spacing();
         let total = self.channel.n_samples();
         let clip = |v: f64| v.clamp(0.0, total as f64) as usize;
-        let samples = clip(index(near) - margin)..clip(index(far) + margin + taps as f64);
-        if samples.len() < taps {
-            return Ok(empty(begin..end, samples));
-        }
+        Ok(clip(index(near) - margin)..clip(index(far) + margin + self.replica_len()? as f64))
+    }
 
-        let Some((echoes, used_pulses)) = self.echoes(begin..end, samples.clone(), atmosphere)?
-        else {
-            return Ok(empty(begin..end, samples));
+    fn replica_len(&self) -> Result<usize> {
+        let chirp = self.channel.chirp()?;
+        Ok(chirp.replica(self.channel.sample_rate()).samples.len())
+    }
+
+    /// Does everything for a block up to the back-projection: finds the pulses and
+    /// samples it needs, reads and compresses those not in the `cache`, and forgets
+    /// those there that it does not need. The pixels should be close to each other, see
+    /// [`Self::focus`].
+    pub fn prepare(&self, cache: &mut EchoCache, pixels: Vec<Vec3>) -> Result<Prepared> {
+        let mut profile = Profile::default();
+        let Some(&middle) = pixels.get(pixels.len() / 2) else {
+            return Err(FocusError::Geometry("no pixels".into()));
         };
-        let config = BackprojectionConfig {
-            timing: self.settings.timing,
-            beam: Some(Beam {
-                centre: sine,
-                width: self.beam_width(),
-                window: self.settings.azimuth_window,
-            }),
-            normalisation: Normalisation::Weights,
+        let (sine, centre_time) = self.beam_centre(middle)?;
+        let apertures =
+            profile.time("apertures", || self.apertures(&pixels, (sine, centre_time)))?;
+        let state = self.orbit.state(centre_time)?;
+        let atmosphere = self.atmosphere(state.position, middle);
+        let coverage = profile.time("coverage", || {
+            pixels
+                .par_iter()
+                .zip(&apertures)
+                .map(|(&x, &aperture)| self.coverage(x, aperture, atmosphere))
+                .collect::<Result<Vec<f32>>>()
+        })?;
+        let pulses = self.pulses(&apertures);
+        let nothing = pulses.len() <= 16 || coverage.iter().all(|&c| c == 0.0);
+        let block = Block {
+            image: Vec::new(),
+            coverage,
+            pulses: pulses.clone(),
+            used_pulses: 0,
+            samples: 0..0,
+            doppler: 2.0 * state.velocity.norm() * sine / self.wavelength(),
+            pixel_pulses: 0,
+            profile,
         };
-        let interpolator = &self.settings.interpolator;
-        let Echoes { data, trajectory } = &echoes;
-        let mut image = match backend {
+        let mut prepared = Prepared {
+            pixels,
+            block,
+            echoes: None,
+        };
+        if nothing {
+            prepared.block.pulses = pulses.start..pulses.start;
+            return Ok(prepared);
+        }
+        let (pixels, block) = (&prepared.pixels, &mut prepared.block);
+        let samples = block
+            .profile
+            .time("coverage", || self.samples(pixels, &apertures, atmosphere))?;
+        block.samples = samples.clone();
+        if samples.len() < self.replica_len()? {
+            return Ok(prepared);
+        }
+        self.load(cache, &pulses, &samples, &mut block.profile)?;
+
+        let (data, times) = block.profile.time("gather pulses", || {
+            self.gather(cache, &pulses, &samples, atmosphere)
+        })?;
+        block.used_pulses = times.len();
+        if times.len() < 4 {
+            return Ok(prepared);
+        }
+        let trajectory = block.profile.time("trajectory", || {
+            Trajectory::from_path(times, |t| {
+                // Checked in `new`.
+                self.orbit
+                    .state(t)
+                    .map_or(Vec3::new(f64::NAN, f64::NAN, f64::NAN), |s| s.position)
+            })
+        });
+        let per_metre = 4.0 * std::f64::consts::PI / self.wavelength();
+        let phases = block.profile.time("troposphere", || {
+            let phase = |&x: &Vec3| Complex64::cis(per_metre * dry_troposphere(state.position, x));
+            if self.settings.troposphere {
+                pixels.par_iter().map(phase).collect()
+            } else {
+                Vec::new()
+            }
+        });
+        prepared.echoes = Some(Echoes {
+            data,
+            trajectory,
+            config: BackprojectionConfig {
+                timing: self.settings.timing,
+                beam: Some(Beam {
+                    centre: sine,
+                    width: self.beam_width(),
+                    window: self.settings.azimuth_window,
+                }),
+                normalisation: Normalisation::Weights,
+            },
+            phases,
+        });
+        Ok(prepared)
+    }
+
+    /// Back-projects a prepared block.
+    pub fn project(&self, backend: &Backend, prepared: Prepared) -> Result<Block> {
+        let Prepared {
+            pixels,
+            mut block,
+            echoes,
+        } = prepared;
+        let Some(echoes) = echoes else {
+            block.image = vec![Complex64::ZERO; pixels.len()];
+            return Ok(block);
+        };
+        let (data, trajectory, config) = (&echoes.data, &echoes.trajectory, &echoes.config);
+        let start = std::time::Instant::now();
+        block.image = match backend {
             Backend::Cpu => {
-                bp_cpu::backproject_with(data, trajectory, pixels, interpolator, &config)
+                block.pixel_pulses = (pixels.len() * trajectory.len()) as u64;
+                bp_cpu::backproject_with(data, trajectory, &pixels, &self.kernel, config)
             }
             Backend::Vulkan(vulkan) => {
-                vulkan
-                    .backproject_with(data, trajectory, pixels, interpolator, &config)?
-                    .0
+                let (image, stats) =
+                    vulkan.backproject_with(data, trajectory, &pixels, &self.kernel, config)?;
+                block.profile.merge(&stats.profile);
+                block.pixel_pulses = stats.pixel_pulses;
+                image
             }
         };
-        let per_metre = 4.0 * std::f64::consts::PI / self.wavelength();
-        if self.settings.troposphere {
-            image
-                .par_iter_mut()
-                .zip(pixels)
-                .for_each(|(v, &x)| *v *= Complex64::cis(per_metre * delay(x)));
-        }
-        Ok(Block {
-            image,
-            coverage,
-            pulses: begin..end,
-            used_pulses,
-            samples,
-            doppler,
-        })
+        block.profile.add(BACK_PROJECTION, start.elapsed());
+        block
+            .image
+            .par_iter_mut()
+            .zip(&echoes.phases)
+            .for_each(|(v, phase)| *v *= phase);
+        Ok(block)
     }
 
     fn spacing(&self) -> f64 {
@@ -509,7 +784,8 @@ impl<'a> Focuser<'a> {
     fn coverage(&self, x: Vec3, (first, last): (f64, f64), atmosphere: f64) -> Result<f32> {
         let length = self.channel.chirp_duration() * self.channel.sample_rate();
         let end = self.channel.n_samples() as f64 - length;
-        let margin = 0.5 * self.settings.interpolator.taps() as f64;
+        // Independent of the interpolation, for the coverage to be so too.
+        let margin = 0.5 * Interpolation::REFERENCE.taps() as f64;
         // The recorded part of the aperture exactly, and at steps within it whether
         // the echo is in the receive window.
         let from = first.max(self.recorded.0);
@@ -520,7 +796,7 @@ impl<'a> Focuser<'a> {
         let mut covered = 0;
         for i in 0..COVERAGE_STEPS {
             let time = from + (to - from) * i as f64 / (COVERAGE_STEPS - 1) as f64;
-            let range = self.orbit.state(time)?.position.distance(x) + atmosphere;
+            let range = self.dense.state(time)?.position.distance(x) + atmosphere;
             let index = (range - self.range_of_lag(0)) / self.spacing();
             covered += usize::from(index >= margin && index <= end - margin);
         }
@@ -528,52 +804,177 @@ impl<'a> Focuser<'a> {
         Ok(((to - from) / (last - first) * in_window) as f32)
     }
 
-    /// Reads and compresses. `None` if less than two pulses hold echoes.
-    fn echoes(
+    /// Makes sure that the cache has the raw samples `samples` of `pulses`, compressed,
+    /// and drops segments without any of these pulses.
+    fn load(
         &self,
-        pulses: Range<usize>,
-        samples: Range<usize>,
-        atmosphere: f64,
-    ) -> Result<Option<(Echoes, usize)>> {
-        let block = self.channel.read(pulses, samples.clone())?;
-        let sample_rate = self.channel.sample_rate();
-        let replica = self.channel.chirp()?.replica(sample_rate);
-        let spectral = |shape| SpectralWindow {
-            shape,
-            bandwidth: self.channel.bandwidth(),
-        };
-        let compressed = match self.settings.range_filter {
-            RangeFilter::Kaiser(beta) => {
-                compress(&block.raw, &replica.with_kaiser_taper(beta), None)
-            }
-            RangeFilter::Window(shape) => compress(&block.raw, &replica, Some(spectral(shape))),
-            RangeFilter::Equalised(shape) => {
-                compress_equalised(&block.raw, &replica, spectral(shape))
-            }
-        };
-        // Pulses without echoes must not count as such, so they are taken out.
-        let whole = 0..samples.len();
-        let kept: Vec<usize> = (0..block.times.len())
-            .filter(|&n| compressed.invalid(n) != std::slice::from_ref(&whole))
-            .collect();
-        if kept.len() < 4 {
-            return Ok(None);
+        cache: &mut EchoCache,
+        pulses: &Range<usize>,
+        samples: &Range<usize>,
+        profile: &mut Profile,
+    ) -> Result<()> {
+        let join = |a: &Range<usize>, b: &Range<usize>| a.start.min(b.start)..a.end.max(b.end);
+        let covered = cache.window.start <= samples.start && samples.end <= cache.window.end;
+        if !covered {
+            cache.segments.clear();
+            // Not less than before, for blocks further on to fit in as well.
+            let known = cache.hint.take();
+            cache.window = match known {
+                Some(hint) => join(&hint, samples),
+                None if cache.window.is_empty() => samples.clone(),
+                None => join(&cache.window, samples),
+            };
+            cache.window.end = cache.window.end.min(self.channel.n_samples());
+            let window = &cache.window;
+            let echoes = |n: &usize| {
+                let ranges = self.echo_samples[*n].iter();
+                ranges
+                    .map(|r| (r.start.max(window.start), r.end.min(window.end)))
+                    .any(|r| r.0 < r.1)
+            };
+            cache.kept = (0..self.channel.n_pulses()).filter(echoes).collect();
+            cache.compressor = Some(profile.time("range compression", || {
+                self.compressor(cache.window.clone())
+            })?);
         }
-        let times: Vec<f64> = kept.iter().map(|&n| block.times[n]).collect();
-        let balanced = balance(&compressed, &kept, &times, self.settings.balance);
+        let needed = pulses.start / SEGMENT..(pulses.end - 1) / SEGMENT + 1;
+        cache.segments.retain(|i, _| needed.contains(i));
+        for i in needed {
+            if !cache.segments.contains_key(&i) {
+                let segment = self.segment(i, cache, profile)?;
+                cache.segments.insert(i, segment);
+            }
+        }
+        Ok(())
+    }
+
+    /// The range compression of the raw samples in `window`.
+    fn compressor(&self, window: Range<usize>) -> Result<Compressor> {
+        let replica = self.channel.chirp()?.replica(self.channel.sample_rate());
+        let receive = self.channel.receive_window(window.start, window.len());
+        let spectral = |shape| {
+            Some(SpectralWindow {
+                shape,
+                bandwidth: self.channel.bandwidth(),
+            })
+        };
+        let compressor = match self.settings.range_filter {
+            RangeFilter::Kaiser(beta) => {
+                Compressor::new(receive, &replica.with_kaiser_taper(beta), None, false)
+            }
+            RangeFilter::Window(shape) => {
+                Compressor::new(receive, &replica, spectral(shape), false)
+            }
+            RangeFilter::Equalised(shape) => {
+                Compressor::new(receive, &replica, spectral(shape), true)
+            }
+        };
+        Ok(compressor.upsampling(self.settings.interpolation))
+    }
+
+    /// Reads, compresses and weights segment `i`.
+    fn segment(&self, i: usize, cache: &EchoCache, profile: &mut Profile) -> Result<Segment> {
+        let (window, kept) = (&cache.window, &cache.kept);
+        let end = ((i + 1) * SEGMENT).min(self.channel.n_pulses());
+        let pulses = i * SEGMENT..end;
+        let first = kept.partition_point(|&n| n < pulses.start);
+        let last = kept.partition_point(|&n| n < pulses.end);
+        let segment = |len, samples| Segment {
+            first,
+            len,
+            samples,
+        };
+        if first == last {
+            return Ok(segment(0, Vec::new()));
+        }
+        let block = profile.time("read", || {
+            let valid = &self.echo_samples[pulses.clone()];
+            let options = ReadOptions::default();
+            self.channel
+                .read_valid(pulses.clone(), window.clone(), options, valid)
+        })?;
+        let compressor = cache.compressor.as_ref().expect("made with the window");
+        let compressed = profile.time("range compression", || compressor.compress(&block.raw));
+        let samples = profile.time("balance", || {
+            let invalid = |n: usize| {
+                if pulses.contains(&n) {
+                    compressed.invalid(n - pulses.start).to_vec()
+                } else {
+                    complement(&self.echo_samples[n], window)
+                }
+            };
+            Balancer {
+                compressed: &compressed,
+                pulses: &pulses,
+                kept,
+                times: self.channel.times(),
+                interval: self.interval,
+                how: self.settings.balance,
+            }
+            .weighted(first..last, &invalid)
+        });
+        Ok(segment(compressed.data.range_axis().len, samples))
+    }
+
+    /// The compressed echoes of the raw samples `samples` of `pulses`, from the cache,
+    /// and when these pulses were sent. The atmosphere is in the range axis.
+    fn gather(
+        &self,
+        cache: &EchoCache,
+        pulses: &Range<usize>,
+        samples: &Range<usize>,
+        atmosphere: f64,
+    ) -> Result<(RangeCompressedData, Vec<f64>)> {
+        let kept = {
+            let position = |pulse| cache.kept.partition_point(|&n| n < pulse);
+            position(pulses.start)..position(pulses.end)
+        };
+        let times: Vec<f64> = cache.kept[kept.clone()]
+            .iter()
+            .map(|&n| self.channel.times()[n])
+            .collect();
+        let factor = self.settings.interpolation.factor();
+        let len = factor * (samples.len() - self.replica_len()?) + 1;
+        let from = factor * (samples.start - cache.window.start);
+        // The weights are to be 1 on average over these pulses.
+        let scale = match (self.settings.balance, &times[..]) {
+            (Balance::Intervals | Balance::Gaps, [first, .., last]) => {
+                (self.interval * (times.len() - 1) as f64 / (last - first)) as f32
+            }
+            _ => 1.0,
+        };
+        let mut gathered = vec![Complex32::ZERO; times.len() * len];
+        gathered
+            .par_chunks_mut(len)
+            .zip(kept.clone())
+            .for_each(|(row, k)| {
+                let segment = &cache.segments[&(cache.kept[k] / SEGMENT)];
+                let pulse = &segment.samples[(k - segment.first) * segment.len..][..segment.len];
+                for (to, v) in row.iter_mut().zip(&pulse[from..from + len]) {
+                    *to = v * scale;
+                }
+            });
         let axis = RangeAxis {
             start: self.range_of_lag(samples.start) - atmosphere,
-            ..*compressed.data.range_axis()
+            spacing: self.spacing() / factor as f64,
+            len,
         };
-        let trajectory = Trajectory::from_path(times, |t| {
-            // Checked in `new`.
-            self.orbit
-                .state(t)
-                .map_or(Vec3::new(f64::NAN, f64::NAN, f64::NAN), |s| s.position)
-        });
-        let data = RangeCompressedData::new(balanced, axis, compressed.data.wavelength());
-        Ok(Some((Echoes { data, trajectory }, kept.len())))
+        Ok((
+            RangeCompressedData::new(gathered, axis, self.wavelength()),
+            times,
+        ))
     }
+}
+
+/// Stage of [`Block::profile`] that is all of the back-projection. Those beginning with
+/// `gpu:` are parts of it.
+pub const BACK_PROJECTION: &str = "back-projection";
+
+/// First start and last end.
+fn hull(apertures: &[(f64, f64)]) -> (f64, f64) {
+    let first = apertures.iter().map(|a| a.0).fold(f64::MAX, f64::min);
+    let last = apertures.iter().map(|a| a.1).fold(f64::MIN, f64::max);
+    (first, last)
 }
 
 /// Neighbours on either side that can stand in for a blind pulse.
@@ -581,48 +982,87 @@ const REACH: usize = 3;
 /// Share of the energy around a pulse below which it is not raised further.
 const LEAST_SHARE: f32 = 0.25;
 
-/// The pulses `kept` of `compressed`, sent at `times`, weighted as `how` says. The
-/// weights are 1 on average.
-fn balance(compressed: &Compressed, kept: &[usize], times: &[f64], how: Balance) -> Vec<Complex32> {
-    let n = times.len();
-    let mean = (times[n - 1] - times[0]) / (n - 1) as f64;
-    // Half way to the neighbours on both sides.
-    let interval = |i: usize| {
-        let (before, after) = (i.saturating_sub(1), (i + 1).min(n - 1));
-        ((times[after] - times[before]) / (after - before) as f64 / mean) as f32
-    };
-    let weights: Vec<f32> = match how {
-        Balance::None => vec![1.0; n],
-        Balance::Intervals | Balance::Gaps => (0..n).map(interval).collect(),
-    };
-    let coverage: Vec<Vec<f32>> = match how {
-        Balance::Gaps => kept.par_iter().map(|&n| compressed.coverage(n)).collect(),
-        _ => Vec::new(),
-    };
-    let len = compressed.data.range_axis().len;
-    let mut out = vec![Complex32::ZERO; n * len];
-    out.par_chunks_mut(len).enumerate().for_each(|(i, row)| {
-        let pulse = compressed.data.pulse(kept[i]);
-        if coverage.is_empty() {
-            for (o, v) in row.iter_mut().zip(pulse) {
-                *o = v * weights[i];
+/// Weights for the pulses of a segment.
+struct Balancer<'a> {
+    compressed: &'a Compressed,
+    /// The pulses compressed.
+    pulses: &'a Range<usize>,
+    /// Numbers of all pulses with echoes, and the times of all pulses.
+    kept: &'a [usize],
+    times: &'a [f64],
+    /// Interval of a pulse of weight 1.
+    interval: f64,
+    how: Balance,
+}
+
+impl Balancer<'_> {
+    /// Interval that the pulse at position `k` of `kept` stands for: half way to the
+    /// neighbours on both sides.
+    fn weight(&self, k: usize) -> f32 {
+        if self.how == Balance::None {
+            return 1.0;
+        }
+        let (before, after) = (k.saturating_sub(1), (k + 1).min(self.kept.len() - 1));
+        let length = self.times[self.kept[after]] - self.times[self.kept[before]];
+        (length / (after - before).max(1) as f64 / self.interval) as f32
+    }
+
+    /// The weighted samples of the pulses at the positions `own` in `kept`, all in the
+    /// segment, given the invalid raw samples of any pulse.
+    fn weighted(
+        &self,
+        own: Range<usize>,
+        invalid: &(dyn Fn(usize) -> Vec<Range<usize>> + Sync),
+    ) -> Vec<Complex32> {
+        let around = own.start.saturating_sub(REACH)..(own.end + REACH).min(self.kept.len());
+        let weights: Vec<f32> = around.clone().map(|k| self.weight(k)).collect();
+        let coverage: Vec<Vec<f32>> = match self.how {
+            Balance::Gaps => around
+                .clone()
+                .into_par_iter()
+                .map(|k| self.compressed.coverage_with(&invalid(self.kept[k])))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let len = self.compressed.data.range_axis().len;
+        let mut out = vec![Complex32::ZERO; own.len() * len];
+        out.par_chunks_mut(len).zip(own).for_each(|(row, k)| {
+            let pulse = self.compressed.data.pulse(self.kept[k] - self.pulses.start);
+            let weight = weights[k - around.start];
+            let Some(first) = coverage.first() else {
+                for (o, v) in row.iter_mut().zip(pulse) {
+                    *o = v * weight;
+                }
+                return;
+            };
+            // Weighted share of the energy that arrived in this and the pulses around.
+            let mut share = vec![0.0f32; first.len()];
+            let mut total = 0.0;
+            for j in k.saturating_sub(REACH)..(k + REACH + 1).min(self.kept.len()) {
+                let w = weights[j - around.start] * (REACH + 1 - j.abs_diff(k)) as f32;
+                total += w;
+                for (s, c) in share.iter_mut().zip(&coverage[j - around.start]) {
+                    *s += w * c;
+                }
             }
-            return;
-        }
-        // Weighted share of the energy that arrived in this and the pulses around.
-        let around = i.saturating_sub(REACH)..(i + REACH + 1).min(n);
-        let mut share = vec![0.0f32; len];
-        let mut total = 0.0;
-        for k in around {
-            let w = weights[k] * (REACH + 1 - k.abs_diff(i)) as f32;
-            total += w;
-            for (s, c) in share.iter_mut().zip(&coverage[k]) {
-                *s += w * c;
+            for s in &mut share {
+                *s = weight / (*s / total).max(LEAST_SHARE);
             }
-        }
-        for ((o, v), s) in row.iter_mut().zip(pulse).zip(&share) {
-            *o = v * (weights[i] / (s / total).max(LEAST_SHARE));
-        }
-    });
-    out
+            // One value per sample of the receiver; linear in between.
+            let factor = if len > 1 {
+                (len - 1) / (share.len() - 1)
+            } else {
+                1
+            };
+            for (i, (o, v)) in row.iter_mut().zip(pulse).enumerate() {
+                let (whole, part) = (i / factor, i % factor);
+                let mut gain = share[whole];
+                if part > 0 {
+                    gain += (share[whole + 1] - gain) * (part as f32 / factor as f32);
+                }
+                *o = v * gain;
+            }
+        });
+        out
+    }
 }

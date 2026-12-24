@@ -181,6 +181,8 @@ pub(crate) struct Track<'a> {
     /// Empty for stop-and-go.
     receive: Vec<ReceiveArc>,
     beam: Option<BeamTrack<'a>>,
+    /// If the path is smooth.
+    knots: Option<Knots>,
 }
 
 /// Antenna position after a delay `τ`: `middle + s (first + s second)` with
@@ -221,6 +223,7 @@ impl<'a> Track<'a> {
             transmit: positions,
             receive: Vec::new(),
             beam: None,
+            knots: Knots::new(&[&|n| positions[n]], positions.len(), &|n| n as f64),
         }
     }
 
@@ -252,10 +255,22 @@ impl<'a> Track<'a> {
                 trajectory.times().iter().map(arc).collect()
             }
         };
+        let transmit = trajectory.positions();
+        let times = trajectory.times();
+        let knots = {
+            let sent = |n: usize| transmit[n];
+            let middle = |n: usize| receive.get(n).map_or(Vec3::ZERO, |arc| arc.middle);
+            let first = |n: usize| receive.get(n).map_or(Vec3::ZERO, |arc| arc.first);
+            let second = |n: usize| receive.get(n).map_or(Vec3::ZERO, |arc| arc.second);
+            Knots::new(&[&sent, &middle, &first, &second], times.len(), &|n| {
+                times[n]
+            })
+        };
         Self {
-            transmit: trajectory.positions(),
+            transmit,
             receive,
             beam: config.beam.map(|beam| BeamTrack::new(trajectory, beam)),
+            knots,
         }
     }
 
@@ -308,6 +323,134 @@ impl<'a> Track<'a> {
             None => 0..self.transmit.len(),
             Some(beam) => beam.pulses(centre, radius),
         }
+    }
+
+    /// Some of the pulses `used` that have all points within `radius` of `centre`
+    /// inside the beam with their whole interval: nearly all of these, in practice.
+    pub fn inner_pulses(&self, centre: Vec3, radius: f64, used: &Range<usize>) -> Range<usize> {
+        match &self.beam {
+            None => used.clone(),
+            Some(beam) => beam.inner_pulses(centre, radius, used),
+        }
+    }
+
+    /// Whether pulses inside the beam have different weights.
+    pub fn is_tapered(&self) -> bool {
+        let window = self.beam.as_ref().map(|beam| beam.beam.window);
+        matches!(window, Some(RangeWindow::RaisedCosine { .. }))
+    }
+
+    /// Calls `each` with the number and [`Self::local_range`] of the given pulses.
+    ///
+    /// On a smooth path these are interpolated between every [`KNOT_PULSES`]th pulse,
+    /// which leaves an error below 1e-6 m and evaluates the geometry for few of them.
+    pub fn local_ranges(
+        &self,
+        pulses: Range<usize>,
+        centre: Vec3,
+        mut each: impl FnMut(usize, LocalRange),
+    ) {
+        if let Some(knots) = &self.knots
+            && pulses.len() > 4
+        {
+            let first = knots.first(pulses.start);
+            let last = knots.first(pulses.end - 1) + 3;
+            let local: Vec<LocalRange> = (first..=last)
+                .map(|k| self.local_range(knots.pulse(k), centre))
+                .collect();
+            let nearest = local.iter().map(|l| l.range).fold(f64::MAX, f64::min);
+            // Error of a cubic for sqrt(x² + d²), whose fourth derivative is below 4 / R³.
+            if 0.1 * knots.spacing.powi(4) < 1e-7 * nearest.powi(3) {
+                for n in pulses {
+                    let nodes = &local[knots.first(n) - first..][..4];
+                    let mut range = 0.0;
+                    let mut gradient = Vec3::ZERO;
+                    for (node, &w) in nodes.iter().zip(&knots.weights[n]) {
+                        range += node.range * w;
+                        gradient = gradient + node.gradient * w;
+                    }
+                    each(n, LocalRange { range, gradient });
+                }
+                return;
+            }
+        }
+        for n in pulses {
+            each(n, self.local_range(n, centre));
+        }
+    }
+}
+
+/// Pulses from one knot to the next: about 130 m of flight for NISAR.
+const KNOT_PULSES: usize = 32;
+/// Deviation of the path from the cubics between the knots that is accepted, m. Times
+/// of day in `f64` alone make for 1e-7 m.
+const KNOT_TOLERANCE: f64 = 1e-6;
+
+/// Cubic interpolation over the pulses, from every [`KNOT_PULSES`]th and the last.
+struct Knots {
+    n_pulses: usize,
+    count: usize,
+    /// Lagrange weights of the four knots from [`Self::first`] on, for each pulse.
+    weights: Vec<[f64; 4]>,
+    /// Longest distance between neighbouring knots, m.
+    spacing: f64,
+}
+
+impl Knots {
+    /// Pulse of knot `k`.
+    fn pulse(&self, k: usize) -> usize {
+        (k * KNOT_PULSES).min(self.n_pulses - 1)
+    }
+
+    /// First knot to use for pulse `n`.
+    fn first(&self, n: usize) -> usize {
+        (n / KNOT_PULSES).saturating_sub(1).min(self.count - 4)
+    }
+
+    /// `None` if the paths (each with a point per pulse) are not smooth functions of
+    /// `time` to [`KNOT_TOLERANCE`], or too short.
+    fn new(
+        paths: &[&(dyn Fn(usize) -> Vec3 + Sync)],
+        n: usize,
+        time: &dyn Fn(usize) -> f64,
+    ) -> Option<Self> {
+        let count = n.saturating_sub(1).div_ceil(KNOT_PULSES) + 1;
+        if count < 4 {
+            return None;
+        }
+        let mut knots = Self {
+            n_pulses: n,
+            count,
+            weights: Vec::with_capacity(n),
+            spacing: 0.0,
+        };
+        for i in 0..n {
+            let first = knots.first(i);
+            let nodes: [f64; 4] = std::array::from_fn(|k| time(knots.pulse(first + k)));
+            knots.weights.push(std::array::from_fn(|k| {
+                let others = (0..4).filter(|&j| j != k).map(|j| nodes[j]);
+                others.map(|t| (time(i) - t) / (nodes[k] - t)).product()
+            }));
+        }
+        let smooth = |path: &(dyn Fn(usize) -> Vec3 + Sync)| {
+            (0..n).all(|i| {
+                let first = knots.first(i);
+                let origin = path(knots.pulse(first));
+                let mut sum = Vec3::ZERO;
+                for (k, &w) in knots.weights[i].iter().enumerate() {
+                    sum = sum + (path(knots.pulse(first + k)) - origin) * w;
+                }
+                // Also false for NaN.
+                (path(i) - origin).distance(sum) < KNOT_TOLERANCE
+            })
+        };
+        if !paths.iter().all(|path| smooth(*path)) {
+            return None;
+        }
+        let steps =
+            (1..count).map(|k| paths[0](knots.pulse(k)).distance(paths[0](knots.pulse(k - 1))));
+        knots.spacing = steps.fold(0.0, f64::max);
+        Some(knots)
     }
 }
 
@@ -438,6 +581,41 @@ impl<'a> BeamTrack<'a> {
         }
         first..last + 1
     }
+
+    fn inner_pulses(&self, centre: Vec3, radius: f64, used: &Range<usize>) -> Range<usize> {
+        // Number of pulses from pulse `i` on that certainly are inside, by the bounds of
+        // `pulses`; 0 if this one may not be.
+        let inside = |i: usize| -> usize {
+            let range = self.positions[i].distance(centre);
+            if radius > 0.25 * range {
+                return 0;
+            }
+            let u = (centre - self.positions[i]) * (1.0 / range);
+            let s = u.dot(self.pulses[i].heading);
+            let rate = self.longest_step / (0.5 * range) + self.largest_turn;
+            let reach = 0.5 * self.beam.width
+                - 0.5 * rate
+                - radius / (range - radius)
+                - 1e-5 * self.beam.width;
+            let left = reach - (s - self.beam.centre).abs();
+            if left <= 0.0 {
+                return 0;
+            }
+            let near = 0.5 * range / self.longest_step;
+            ((left / rate).min(near) as usize).max(1)
+        };
+        let Some(first) = used.clone().find(|&i| inside(i) > 0) else {
+            return used.start..used.start;
+        };
+        let mut end = first;
+        while end < used.end {
+            match inside(end) {
+                0 => break,
+                k => end = end.saturating_add(k).min(used.end),
+            }
+        }
+        first..end
+    }
 }
 
 #[cfg(test)]
@@ -489,6 +667,17 @@ mod tests {
                     };
                     assert!(found.contains(&first) && found.contains(&last));
                     assert!(found.len() <= last + 1 - first + 10, "{found:?}");
+                    // All of the inner ones have weight 1 everywhere, and they are most
+                    // of those that do.
+                    let inner = track.inner_pulses(centre, radius, &found);
+                    let full = |n: &usize| {
+                        [-1.0, 0.0, 1.0].iter().all(|side| {
+                            track.weight(*n, centre + frame.along * (side * radius)) == 1.0
+                        })
+                    };
+                    let expected = found.clone().filter(full).count();
+                    assert!(inner.clone().all(|n| full(&n)));
+                    assert!(inner.len() + 10 >= expected, "{inner:?}, {expected}");
                 }
             }
         }
@@ -549,6 +738,58 @@ mod tests {
             assert!(pulses > 1500);
             assert!(phase < 5e-5 && q < 2e-6 && weight < 0.02);
         }
+    }
+
+    /// Interpolation between knots against every pulse on its own, also with uneven
+    /// intervals, and not at all on a rough path.
+    #[test]
+    fn ranges_between_knots_are_exact_on_smooth_paths_only() {
+        let scene = scene(3000);
+        let axis = RangeAxis {
+            start: 850e3,
+            spacing: 6.0,
+            len: 20_000,
+        };
+        let config = BackprojectionConfig {
+            timing: Timing::LightTime,
+            ..BackprojectionConfig::default()
+        };
+        let mut time = 0.0;
+        let times: Vec<f64> = (0..3000)
+            .map(|i| {
+                time += 5e-4 * (1.0 + 0.12 * f64::from(i).sin());
+                73_000.0 + time
+            })
+            .collect();
+        let even = &scene.trajectory;
+        let uneven = Trajectory::from_path(times, |t| even.position_at(t - 73_000.75));
+        let centre = scene.ground.point(100.0, 3e4);
+        for trajectory in [even, &uneven] {
+            let track = Track::new(trajectory, &axis, &config);
+            assert!(track.knots.is_some());
+            for pulses in [0..3000, 17..40, 1000..1003, 2990..3000, 5..5] {
+                let mut next = pulses.start;
+                let (mut worst, mut turn) = (0.0f64, 0.0f64);
+                track.local_ranges(pulses.clone(), centre, |n, local| {
+                    assert_eq!(n, next);
+                    next += 1;
+                    let exact = track.local_range(n, centre);
+                    worst = worst.max((local.range - exact.range).abs());
+                    turn = turn.max((local.gradient - exact.gradient).norm());
+                });
+                assert_eq!(next, pulses.end);
+                println!("{pulses:?}: range {worst:.1e} m, direction {turn:.1e}");
+                assert!(worst < 1e-6 && turn < 1e-10);
+            }
+        }
+        let mut shaken = even.positions().to_vec();
+        shaken[1234] = shaken[1234] + Vec3::new(0.0, 1e-4, 0.0);
+        let track = Track::stationary(&shaken);
+        assert!(track.knots.is_none());
+        track.local_ranges(1230..1240, centre, |n, local| {
+            assert_eq!(local, track.local_range(n, centre));
+        });
+        assert!(Track::stationary(&shaken[..1200]).knots.is_some());
     }
 
     /// Phase errors of several models of the round trip, against the light-time

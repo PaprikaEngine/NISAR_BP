@@ -45,6 +45,7 @@ pub mod math;
 pub mod orbit;
 pub mod params;
 pub mod product;
+pub mod profile;
 pub mod rangecomp;
 pub mod raw_sim;
 #[cfg(feature = "hdf5")]

@@ -40,19 +40,31 @@
 //! output: `m = 0..=N - M`. Echoes that overlap the window only partly, at ranges
 //! up to one pulse length outside the output axis on either side, are discarded.
 //!
+//! # Upsampling
+//!
+//! With [`Compressor::upsampling`] the output has a multiple of the samples, as interpolation by the
+//! zero-padded inverse FFT gives them, for a kernel of few taps
+//! ([`crate::interp::Interpolation`]). Between the samples of the receiver the filter
+//! is a little longer than the replica: it dies away as `1 / (π k)` over `k` samples
+//! beyond both ends. So at the very ends of the output some of the energy is missing
+//! from the samples between the original ones. 40 samples from them no effect was found:
+//! an echo there differs by 3e-6 from that of the 32-tap kernel, as anywhere else
+//! (`tests/interpolation.rs`).
+//!
 //! Invalid samples (see [`RawData::set_invalid`]) are zeroed before filtering.
 //! Output samples are *not* rescaled for what was lost;
 //! [`Compressed::coverage`] reports it.
 
-use std::{f64::consts::PI, ops::Range};
+use std::{f64::consts::PI, ops::Range, sync::Arc};
 
 use num_complex::{Complex32, Complex64};
 use rayon::prelude::*;
-use rustfft::FftPlanner;
+use rustfft::{Fft, FftPlanner};
 
 use crate::{
     data::{RangeAxis, RangeCompressedData},
     geometry::SPEED_OF_LIGHT,
+    interp::Interpolation,
     math::bessel_i0,
     sim::RangeWindow,
 };
@@ -301,6 +313,8 @@ pub struct Compressed {
     /// `cumulative[k]` is the share of the peak that replica samples `0..k`
     /// provide; it goes from 0 to 1.
     cumulative: Vec<f64>,
+    /// Output samples per sample of the receiver.
+    factor: usize,
 }
 
 impl Compressed {
@@ -309,7 +323,8 @@ impl Compressed {
         &self.invalid[n]
     }
 
-    /// For each output sample of pulse `n`, the expected peak amplitude of a
+    /// For each output sample of pulse `n` that is at a sample of the receiver (all of
+    /// them unless upsampled), the expected peak amplitude of a
     /// target there relative to that with no invalid samples: 1 where nothing
     /// was lost, 0 where everything was.
     ///
@@ -318,9 +333,15 @@ impl Compressed {
     /// The value is exact for a delay on an output sample. It says nothing about
     /// the shape of the response, which a gap also distorts.
     pub fn coverage(&self, n: usize) -> Vec<f32> {
+        self.coverage_with(&self.invalid[n])
+    }
+
+    /// [`Self::coverage`] of a pulse whose invalid raw samples are `invalid`.
+    pub(crate) fn coverage_with(&self, invalid: &[Range<usize>]) -> Vec<f32> {
         let taps = self.cumulative.len() - 1;
-        let mut coverage = vec![1.0f64; self.data.range_axis().len];
-        for gap in &self.invalid[n] {
+        let len = (self.data.range_axis().len - 1) / self.factor + 1;
+        let mut coverage = vec![1.0f64; len];
+        for gap in invalid {
             // Lags whose replica, at raw samples m..m + taps, meets the gap.
             let first = gap.start.saturating_sub(taps - 1);
             for (m, value) in coverage.iter_mut().enumerate().take(gap.end).skip(first) {
@@ -352,7 +373,7 @@ impl Compressed {
 /// If the sampling rates differ, the replica is empty, has no energy in the
 /// passband or is longer than the receive window.
 pub fn compress(raw: &RawData, replica: &Replica, window: Option<SpectralWindow>) -> Compressed {
-    compress_filtered(raw, replica, window, false)
+    Compressor::new(*raw.window(), replica, window, false).compress(raw)
 }
 
 /// Like [`compress`], but equalising the spectrum of the replica within the
@@ -385,126 +406,264 @@ pub fn compress(raw: &RawData, replica: &Replica, window: Option<SpectralWindow>
 /// # Panics
 /// As [`compress`].
 pub fn compress_equalised(raw: &RawData, replica: &Replica, window: SpectralWindow) -> Compressed {
-    compress_filtered(raw, replica, Some(window), true)
+    Compressor::new(*raw.window(), replica, Some(window), true).compress(raw)
 }
 
-/// The filter is `conj(P) G`, with a real gain `G`: the window, divided by
-/// `|P|²` if `equalise`.
-fn compress_filtered(
-    raw: &RawData,
-    replica: &Replica,
-    window: Option<SpectralWindow>,
-    equalise: bool,
-) -> Compressed {
-    let receive = *raw.window();
-    let fs = receive.sample_rate;
-    assert!(
-        (replica.sample_rate / fs - 1.0).abs() < 1e-12,
-        "replica and raw data differ in sampling rate"
-    );
-    let (n, taps) = (receive.len, replica.samples.len());
-    assert!(
-        (1..=n).contains(&taps),
-        "replica must be non-empty and fit in the receive window"
-    );
-    let len = n - taps + 1;
+/// Puts the spectrum of a signal in `buffer`, as by a forward FFT of `len` points, in
+/// the places it has in one of the whole length of `buffer`, a multiple of `len`.
+fn stretch_spectrum(buffer: &mut [Complex64], len: usize) {
+    let total = buffer.len();
+    if total == len {
+        return;
+    }
+    let half = len / 2;
+    buffer[len..].fill(Complex64::ZERO);
+    // Negative frequencies. Those not overwritten here are cleared.
+    for i in (half + 1..len).rev() {
+        buffer[total - len + i] = buffer[i];
+        buffer[i] = Complex64::ZERO;
+    }
+    // The highest frequency stands for both signs.
+    let shared = buffer[half] * 0.5;
+    buffer[half] = shared;
+    buffer[total - half] = shared;
+}
 
-    // Lags 0..len are free of circular wrap-around for any FFT length of at
-    // least n. The extra room is for the long tails of a band-limited filter.
-    let fft_len = (n + 2 * taps).next_power_of_two();
+/// Makes compressed data finer for the kernel of `interpolation`. Data that are range
+/// compressed here had better come from [`Compressor::upsampling`]: this cannot know what
+/// lies beyond the ends, takes it for zero, and so is less accurate near them.
+///
+/// # Panics
+/// If the interpolation is not valid.
+pub fn upsample(data: &RangeCompressedData, interpolation: Interpolation) -> RangeCompressedData {
+    assert!(interpolation.is_valid());
+    let factor = interpolation.factor();
+    if factor == 1 {
+        return data.clone();
+    }
+    let axis = *data.range_axis();
+    let fft_len = (2 * axis.len).next_power_of_two();
+    let long = factor * fft_len;
     let mut planner = FftPlanner::<f64>::new();
     let forward = planner.plan_fft_forward(fft_len);
-    let inverse = planner.plan_fft_inverse(fft_len);
-
-    let mut spectrum = vec![Complex64::ZERO; fft_len];
-    spectrum[..taps].copy_from_slice(&replica.samples);
-    forward.process(&mut spectrum);
-    let frequency = |i: usize| {
-        let signed = if i <= fft_len / 2 {
-            i as f64
-        } else {
-            i as f64 - fft_len as f64
-        };
-        signed * fs / fft_len as f64
-    };
-    let mut weights: Vec<f64> = (0..fft_len)
-        .map(|i| window.map_or(1.0, |w| w.weight(frequency(i))))
+    let inverse = planner.plan_fft_inverse(long);
+    let gain: Vec<f64> = (0..fft_len)
+        .map(|i| interpolation.correction(signed_bin(i, fft_len) / fft_len as f64))
+        .map(|gain| gain / fft_len as f64)
         .collect();
-    if let (true, Some(w)) = (equalise, window) {
-        let (sum, count) = (0..fft_len)
-            .filter(|&i| frequency(i).abs() <= 0.5 * w.bandwidth)
-            .fold((0.0, 0usize), |(sum, count), i| {
-                (sum + spectrum[i].norm_sqr(), count + 1)
-            });
-        let floor = EQUALISATION_FLOOR * sum / count as f64;
-        for (weight, p) in weights.iter_mut().zip(&spectrum) {
-            *weight /= p.norm_sqr().max(floor);
-        }
-    }
-    let zero_lag = spectrum
-        .iter()
-        .zip(&weights)
-        .map(|(p, &w)| p.norm_sqr() * w)
-        .sum::<f64>()
-        / fft_len as f64;
-    assert!(zero_lag > 0.0, "replica has no energy in the passband");
-
-    // The share of each replica sample in the zero-lag value, for `coverage`.
-    let mut filtered: Vec<Complex64> = spectrum.iter().zip(&weights).map(|(p, &w)| p * w).collect();
-    inverse.process(&mut filtered);
-    let mut cumulative = Vec::with_capacity(taps + 1);
-    let mut sum = 0.0;
-    cumulative.push(sum);
-    for (p, g) in replica.samples.iter().zip(&filtered) {
-        sum += (p * g.conj()).re / fft_len as f64 / zero_lag;
-        cumulative.push(sum);
-    }
-
-    // Includes the 1 / fft_len of the unnormalised inverse transform.
-    let filter: Vec<Complex64> = spectrum
-        .iter()
-        .zip(&weights)
-        .map(|(p, &w)| p.conj() * (w / (zero_lag * fft_len as f64)))
-        .collect();
-
-    let mut samples = vec![Complex32::ZERO; raw.n_pulses() * len];
-    let scratch_len = forward
-        .get_inplace_scratch_len()
-        .max(inverse.get_inplace_scratch_len());
-    samples.par_chunks_mut(len).enumerate().for_each_init(
-        || {
-            (
-                vec![Complex64::ZERO; fft_len],
-                vec![Complex64::ZERO; scratch_len],
-            )
-        },
-        |(buffer, scratch), (pulse, out)| {
-            buffer.fill(Complex64::ZERO);
-            for (b, s) in buffer.iter_mut().zip(raw.pulse(pulse)) {
-                *b = Complex64::new(f64::from(s.re), f64::from(s.im));
+    let len = factor * (axis.len - 1) + 1;
+    let mut samples = vec![Complex32::ZERO; data.n_pulses() * len];
+    samples
+        .par_chunks_mut(len)
+        .enumerate()
+        .for_each(|(n, out)| {
+            let mut buffer = vec![Complex64::ZERO; long];
+            for (b, s) in buffer.iter_mut().zip(data.pulse(n)) {
+                *b = Complex64::new(s.re.into(), s.im.into());
             }
-            for gap in raw.invalid(pulse) {
-                buffer[gap.clone()].fill(Complex64::ZERO);
+            forward.process(&mut buffer[..fft_len]);
+            for (b, gain) in buffer.iter_mut().zip(&gain) {
+                *b *= gain;
             }
-            forward.process_with_scratch(buffer, scratch);
-            for (b, h) in buffer.iter_mut().zip(&filter) {
-                *b *= h;
-            }
-            inverse.process_with_scratch(buffer, scratch);
-            for (o, b) in out.iter_mut().zip(buffer.iter()) {
+            stretch_spectrum(&mut buffer, fft_len);
+            inverse.process(&mut buffer);
+            for (o, b) in out.iter_mut().zip(&buffer) {
                 *o = Complex32::new(b.re as f32, b.im as f32);
             }
-        },
-    );
-
+        });
     let axis = RangeAxis {
-        start: SPEED_OF_LIGHT * (receive.start - replica.start) / 2.0,
-        spacing: SPEED_OF_LIGHT / (2.0 * fs),
+        start: axis.start,
+        spacing: axis.spacing / factor as f64,
         len,
     };
-    Compressed {
-        data: RangeCompressedData::new(samples, axis, raw.wavelength()),
-        invalid: raw.invalid.clone(),
-        cumulative,
+    RangeCompressedData::new(samples, axis, data.wavelength())
+}
+
+/// Frequency of bin `i` of an FFT, in bins.
+fn signed_bin(i: usize, len: usize) -> f64 {
+    if i <= len / 2 {
+        i as f64
+    } else {
+        i as f64 - len as f64
+    }
+}
+
+/// The filter of [`compress`] or [`compress_equalised`], ready to use for any number of
+/// blocks of pulses with the same receive window.
+pub struct Compressor {
+    receive: ReceiveWindow,
+    /// Time of the first sample of the replica, and number of samples.
+    start: f64,
+    taps: usize,
+    /// Frequency response, with the scale of the unnormalised inverse FFT.
+    filter: Vec<Complex64>,
+    /// See [`Compressed`].
+    cumulative: Vec<f64>,
+    interpolation: Interpolation,
+    forward: Arc<dyn Fft<f64>>,
+    inverse: Arc<dyn Fft<f64>>,
+}
+
+impl Compressor {
+    /// With `equalise` as [`compress_equalised`], else as [`compress`].
+    ///
+    /// # Panics
+    /// As these, or when equalising without a window.
+    pub fn new(
+        receive: ReceiveWindow,
+        replica: &Replica,
+        window: Option<SpectralWindow>,
+        equalise: bool,
+    ) -> Self {
+        assert!(window.is_some() || !equalise, "equalising needs a passband");
+        let fs = receive.sample_rate;
+        assert!(
+            (replica.sample_rate / fs - 1.0).abs() < 1e-12,
+            "replica and raw data differ in sampling rate"
+        );
+        let (n, taps) = (receive.len, replica.samples.len());
+        assert!(
+            (1..=n).contains(&taps),
+            "replica must be non-empty and fit in the receive window"
+        );
+        // Lags 0..len are free of circular wrap-around for any FFT length of at
+        // least n. The extra room is for the long tails of a band-limited filter.
+        let fft_len = (n + 2 * taps).next_power_of_two();
+        let mut planner = FftPlanner::<f64>::new();
+        let forward = planner.plan_fft_forward(fft_len);
+        let inverse = planner.plan_fft_inverse(fft_len);
+
+        let mut spectrum = vec![Complex64::ZERO; fft_len];
+        spectrum[..taps].copy_from_slice(&replica.samples);
+        forward.process(&mut spectrum);
+        let frequency = |i: usize| signed_bin(i, fft_len) * fs / fft_len as f64;
+        let mut weights: Vec<f64> = (0..fft_len)
+            .map(|i| window.map_or(1.0, |w| w.weight(frequency(i))))
+            .collect();
+        if let (true, Some(w)) = (equalise, window) {
+            let (sum, count) = (0..fft_len)
+                .filter(|&i| frequency(i).abs() <= 0.5 * w.bandwidth)
+                .fold((0.0, 0usize), |(sum, count), i| {
+                    (sum + spectrum[i].norm_sqr(), count + 1)
+                });
+            let floor = EQUALISATION_FLOOR * sum / count as f64;
+            for (weight, p) in weights.iter_mut().zip(&spectrum) {
+                *weight /= p.norm_sqr().max(floor);
+            }
+        }
+        let zero_lag = spectrum
+            .iter()
+            .zip(&weights)
+            .map(|(p, &w)| p.norm_sqr() * w)
+            .sum::<f64>()
+            / fft_len as f64;
+        assert!(zero_lag > 0.0, "replica has no energy in the passband");
+
+        // The share of each replica sample in the zero-lag value, for `coverage`.
+        let mut filtered: Vec<Complex64> =
+            spectrum.iter().zip(&weights).map(|(p, &w)| p * w).collect();
+        inverse.process(&mut filtered);
+        let mut cumulative = Vec::with_capacity(taps + 1);
+        let mut sum = 0.0;
+        cumulative.push(sum);
+        for (p, g) in replica.samples.iter().zip(&filtered) {
+            sum += (p * g.conj()).re / fft_len as f64 / zero_lag;
+            cumulative.push(sum);
+        }
+
+        // Includes the 1 / fft_len of the unnormalised inverse transform.
+        let filter: Vec<Complex64> = spectrum
+            .iter()
+            .zip(&weights)
+            .map(|(p, &w)| p.conj() * (w / (zero_lag * fft_len as f64)))
+            .collect();
+
+        Self {
+            receive,
+            start: replica.start,
+            taps,
+            filter,
+            cumulative,
+            interpolation: Interpolation::REFERENCE,
+            forward,
+            inverse,
+        }
+    }
+
+    /// Also gives the samples that the kernel of `interpolation` needs. For
+    /// [`Interpolation::Sinc`] these are the same.
+    ///
+    /// # Panics
+    /// If the interpolation is not valid, or this has been called before.
+    pub fn upsampling(mut self, interpolation: Interpolation) -> Self {
+        assert!(interpolation.is_valid());
+        assert!(self.interpolation.factor() == 1, "already upsampling");
+        let fft_len = self.filter.len();
+        for (i, h) in self.filter.iter_mut().enumerate() {
+            *h *= interpolation.correction(signed_bin(i, fft_len) / fft_len as f64);
+        }
+        let long = interpolation.factor() * fft_len;
+        self.inverse = FftPlanner::new().plan_fft_inverse(long);
+        self.interpolation = interpolation;
+        self
+    }
+
+    /// Compresses every pulse of `raw`.
+    ///
+    /// # Panics
+    /// If its receive window is another one.
+    pub fn compress(&self, raw: &RawData) -> Compressed {
+        assert!(*raw.window() == self.receive, "another receive window");
+        let factor = self.interpolation.factor();
+        let (forward, inverse, filter) = (&self.forward, &self.inverse, &self.filter);
+        let fft_len = filter.len();
+        // Finer by the factor, up to the last lag.
+        let long = factor * fft_len;
+        let output_len = factor * (self.receive.len - self.taps) + 1;
+        let mut samples = vec![Complex32::ZERO; raw.n_pulses() * output_len];
+        let scratch_len = forward
+            .get_inplace_scratch_len()
+            .max(inverse.get_inplace_scratch_len());
+        samples
+            .par_chunks_mut(output_len)
+            .enumerate()
+            .for_each_init(
+                || {
+                    (
+                        vec![Complex64::ZERO; long],
+                        vec![Complex64::ZERO; scratch_len],
+                    )
+                },
+                |(buffer, scratch), (pulse, out)| {
+                    buffer.fill(Complex64::ZERO);
+                    for (b, s) in buffer.iter_mut().zip(raw.pulse(pulse)) {
+                        *b = Complex64::new(f64::from(s.re), f64::from(s.im));
+                    }
+                    for gap in raw.invalid(pulse) {
+                        buffer[gap.clone()].fill(Complex64::ZERO);
+                    }
+                    forward.process_with_scratch(&mut buffer[..fft_len], scratch);
+                    for (b, h) in buffer.iter_mut().zip(filter) {
+                        *b *= h;
+                    }
+                    stretch_spectrum(buffer, fft_len);
+                    inverse.process_with_scratch(buffer, scratch);
+                    for (o, b) in out.iter_mut().zip(buffer.iter()) {
+                        *o = Complex32::new(b.re as f32, b.im as f32);
+                    }
+                },
+            );
+
+        let axis = RangeAxis {
+            start: SPEED_OF_LIGHT * (self.receive.start - self.start) / 2.0,
+            spacing: SPEED_OF_LIGHT / (2.0 * self.receive.sample_rate) / factor as f64,
+            len: output_len,
+        };
+        Compressed {
+            data: RangeCompressedData::new(samples, axis, raw.wavelength()),
+            invalid: raw.invalid.clone(),
+            cumulative: self.cumulative.clone(),
+            factor,
+        }
     }
 }

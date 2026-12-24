@@ -31,8 +31,8 @@ cargo run -- simulate --timing uncorrected              # what stop-and-go gets 
 cargo run -- simulate --input raw                       # from raw chirp echoes
 cargo run -- simulate --input raw --chirp down --pulse-duration 40 --window hamming
 cargo run -- simulate --input raw --window hamming --equalise
-cargo run -- bench                                      # speed of GPU and CPU
-cargo run -- bench --pulses 40000 --grid 160 --beamwidth 1.1
+cargo run --release -- bench                            # report on a device
+cargo run -- bench single --pulses 40000 --grid 160 --beamwidth 1.1
 cargo run -- help                                       # all options
 cargo test -- --nocapture                               # tests, with measured values
 ```
@@ -47,6 +47,10 @@ cargo run --release --features hdf5 -- focus --input L0B.h5 --rslc RSLC.h5 \
     --radar-grid 7000:7512,24400:24912 --output patch   # grid of the RSLC
 cargo run --release --features hdf5 -- compare --image patch --rslc RSLC.h5
 ```
+
+`focus` writes block by block, shows the time left, and goes on with an unfinished
+image if repeated with `--resume`. `--profile` shows where the time went.
+[docs/performance.md](docs/performance.md) has speeds and what limits them.
 
 Run these inside the container (`docker compose run --rm dev ...`) or natively, see
 [Running on a GPU](#running-on-a-gpu).
@@ -101,8 +105,10 @@ These concern `simulate` and the library's defaults; `focus` is described in
   magnitude for all pixels brighter than -20 dB.
 - `--device <index|name>` selects the device. The default is the first discrete GPU,
   else an integrated one, else the CPU implementation.
-- `--taps <n>` shortens the interpolation kernel. This is faster but less accurate;
-  the error at the band edge is printed (32 taps: 1.5e-4, 16: 6e-3, 8: 0.12).
+- Between range samples `simulate` interpolates with a sinc of 32 taps, the reference.
+  `focus` and `bench` by default first double the samples by FFT and then need 6 taps
+  (`2x6`), which is faster and more accurate. `--taps` of `simulate` and
+  `--interpolation` of `focus` take either form; `src/interp.rs` lists the errors.
 - `--precision f64` runs the shader in `f64` as a check, on devices that can.
 - Work is submitted in pieces of about 0.1 s, as Windows resets a GPU that is busy
   for 2 s.
@@ -126,17 +132,23 @@ On any system, check in this order:
 cargo run --release -- devices
 cargo run --release -- simulate --backend vulkan
 cargo test --release --test vulkan -- --nocapture
-cargo run --release -- bench --grid 2048 --pulses 4096
+cargo run --release -- bench --output bench.txt
 ```
 
-`simulate` should report phase differences well below 0.05 rad. For `bench`, choose
-a grid that takes at least a few seconds. `NISAR_BP_TEST_DEVICE=<index|name>`
-selects the device for the tests.
+`simulate` should report phase differences well below 0.05 rad.
+`NISAR_BP_TEST_DEVICE=<index|name>` selects the device for the tests.
+
+`bench` needs no data. Its report has the limits of the device, the accuracy against
+the CPU, the speed for several interpolations, work-group sizes and dispatch
+durations, and where the time goes. Lines marked `TOO LARGE` or `FAILED` are errors.
+Let nothing else run meanwhile, and send back `bench.txt`. It adapts the image to the
+speed of the device and is meant to take a minute or two; `--quick` is shorter. If it
+finds another work-group size to be clearly faster, pass that to `focus --workgroup`.
 
 ### Container (CPU only)
 
-`docker compose run --rm dev`, then the commands above, with a smaller `bench`: the
-default takes some 10 s. This works on any host, but uses lavapipe, not the GPU.
+`docker compose run --rm dev`, then the commands above, with `bench --quick`. This
+works on any host, but uses lavapipe, not the GPU.
 
 ### macOS (untested)
 
@@ -149,7 +161,8 @@ rustup default stable
 
 The program looks for the loader in `$VULKAN_SDK/lib`, `/opt/homebrew/lib` and
 `/usr/local/lib`. If it finds the loader but no driver, set `VK_DRIVER_FILES` to the
-path of `MoltenVK_icd.json`. Apple GPUs have no `f64`; that test is skipped.
+path of `MoltenVK_icd.json`. Apple GPUs have no `f64`; that test is skipped, and
+`bench` says `no f64 shader`.
 
 ### Fedora with an NVIDIA GPU (untested)
 
@@ -170,13 +183,15 @@ docker compose -f compose.yaml -f compose.nvidia.yaml run --rm dev cargo run
 ```
 
 If only `llvmpipe` is listed, the driver did not get into the container; run natively.
+If `bench` names `llvmpipe` as the tested device, add `--device NVIDIA`.
 
 ### Windows 11 (untested)
 
 Run natively, not in WSL. Install the NVIDIA driver, which includes the Vulkan
 loader, and Rust (<https://rustup.rs>) with the Visual Studio C++ build tools that its
 installer offers. No Vulkan SDK is needed. Use the commands above in PowerShell; set
-variables with `$env:NISAR_BP_TEST_DEVICE = "NVIDIA"`.
+variables with `$env:NISAR_BP_TEST_DEVICE = "NVIDIA"`. In the report of `bench`, no
+dispatch should be longer than a fraction of a second; Windows resets the GPU after 2 s.
 
 ## Development environment
 
