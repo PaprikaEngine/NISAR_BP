@@ -5,6 +5,8 @@ edition = "2024"
 
 [dependencies]
 ash = "0.38"
+# Needs libhdf5; see docs/l0b.md. "f16" is for the complex half floats of NISAR files.
+hdf5 = { package = "hdf5-metno", version = "0.15.5", default-features = false, features = ["complex", "f16"], optional = true }
 num-complex = "0.4"
 rayon = "1"
 rustfft = "6.4.1"
@@ -12,3 +14,22 @@ rustfft = "6.4.1"
 # The reference processor is unusably slow unoptimised; tests inherit this.
 [profile.dev]
 opt-level = 3
+
+[features]
+# Reader for NISAR L0B (RRSD) products.
+hdf5 = ["dep:hdf5"]
+
+[[example]]
+name = "l0b_info"
+required-features = ["hdf5"]
+
+[[test]]
+name = "l0b"
+required-features = ["hdf5"]
+
+[[test]]
+name = "l0b_isce3"
+required-features = ["hdf5"]
+
+[dev-dependencies]
+half = "2.7.1"
