@@ -1,6 +1,9 @@
 //! Command-line front end: list Vulkan devices, analyse a simulated target, or
 //! measure the speed of a back-projector.
 
+#[cfg(feature = "hdf5")]
+mod real;
+
 use std::{error::Error, process::ExitCode, time::Instant};
 
 use nisar_bp::{
@@ -30,6 +33,8 @@ const USAGE: &str = "\
 usage: nisar-bp [devices]
        nisar-bp simulate [options]
        nisar-bp bench [options]
+       nisar-bp focus --input <L0B file> --output <name> [options]
+       nisar-bp compare --image <name> --rslc <RSLC file>
 
 common options:
   --trajectory line|orbit|earth-fixed
@@ -97,8 +102,16 @@ fn run() -> Result<(), Box<dyn Error>> {
         [] | ["devices"] => devices(),
         ["simulate", options @ ..] => run_simulation(options),
         ["bench", options @ ..] => run_benchmark(options),
+        #[cfg(feature = "hdf5")]
+        ["focus", options @ ..] => real::focus(options),
+        #[cfg(feature = "hdf5")]
+        ["compare", options @ ..] => real::compare(options),
+        #[cfg(not(feature = "hdf5"))]
+        ["focus" | "compare", ..] => Err("this needs a build with --features hdf5".into()),
         ["help" | "--help" | "-h"] => {
             println!("{USAGE}");
+            #[cfg(feature = "hdf5")]
+            println!("\n{}", real::USAGE);
             Ok(())
         }
         _ => Err(format!("unknown command\n{USAGE}").into()),

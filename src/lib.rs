@@ -29,7 +29,12 @@ pub mod analysis;
 pub mod aperture;
 pub mod bp_cpu;
 pub mod bp_vulkan;
+pub mod compare;
 pub mod data;
+pub mod dem;
+#[cfg(feature = "hdf5")]
+pub mod focus;
+pub mod geolocation;
 pub mod geometry;
 pub mod grid;
 pub mod image;
@@ -39,8 +44,11 @@ pub mod l0b;
 pub mod math;
 pub mod orbit;
 pub mod params;
+pub mod product;
 pub mod rangecomp;
 pub mod raw_sim;
+#[cfg(feature = "hdf5")]
+pub mod rslc;
 pub mod scene;
 pub mod sim;
 pub mod tiling;

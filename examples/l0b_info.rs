@@ -144,14 +144,17 @@ fn print_summary(path: &Path) -> Result<(), Box<dyn Error>> {
             );
             // Some 7.5 km/s; an inertial velocity would differ by up to 0.5 km/s.
             show_ok("speed", format!("{:.2} m/s", first.velocity.norm()));
-            // The velocity has to be the derivative of the position.
-            let [a, b] = [first, orbit.state_vectors()[1]];
-            let chord = (b.position - a.position) * (1.0 / (b.time - a.time));
-            let mean = (a.velocity + b.velocity) * 0.5;
-            show_ok(
-                "position rate - velocity",
-                format!("{:.3} m/s", (chord - mean).norm()),
-            );
+            // The velocity has to be the derivative of the position: that of the
+            // polynomial through five positions, at the middle one.
+            if let Some([a, b, c, d, e]) = orbit.state_vectors().first_chunk::<5>() {
+                let near = (d.position - b.position) * (8.0 / 12.0);
+                let far = (e.position - a.position) * (1.0 / 12.0);
+                let rate = (near - far) * (4.0 / (e.time - a.time));
+                show_ok(
+                    "position rate - velocity",
+                    format!("{:.3} m/s", (rate - c.velocity).norm()),
+                );
+            }
         }
         Err(error) => println!("  ERROR: {error}"),
     }
@@ -172,7 +175,7 @@ fn widen(v: Complex32) -> Complex64 {
 }
 
 /// Compares the sampled chirp with the analytic one that is used for compression,
-/// taking its first sample to be the start of the pulse.
+/// aligning their middles: the length of a pulse need not be a whole number of samples.
 fn describe_waveform(c: &Channel, waveform: &[Complex32]) -> String {
     let fs = c.sample_rate();
     let mut text = format!(
@@ -183,7 +186,7 @@ fn describe_waveform(c: &Channel, waveform: &[Complex32]) -> String {
     if let Ok(chirp) = c.chirp() {
         let (mut product, mut a, mut b) = (Complex64::ZERO, 0.0, 0.0);
         for (k, &w) in waveform.iter().enumerate() {
-            let p = chirp.value(k as f64 / fs - 0.5 * chirp.duration);
+            let p = chirp.value((k as f64 - 0.5 * (waveform.len() - 1) as f64) / fs);
             product += widen(w) * p.conj();
             a += p.norm_sqr();
             b += widen(w).norm_sqr();
@@ -282,7 +285,13 @@ fn print_channel(file: &L0bFile, c: &Channel) {
             format!("{noise} of {n}")
         }))
     });
-    show("pulses without echo", noise);
+    show("noise and calibration pulses", noise);
+    let empty = c.valid_samples(0..n).map(|v| {
+        let first = v.iter().position(|v| !v.is_empty());
+        let count = v.iter().filter(|v| v.is_empty()).count();
+        format!("{count} of {n}, first pulse with any: {first:?}")
+    });
+    show("pulses without valid samples", empty);
     if let Err(error) = file
         .orbit(c.epoch())
         .map_err(|e| e.to_string())

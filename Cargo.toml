@@ -8,8 +8,11 @@ ash = "0.38"
 # Needs libhdf5; see docs/l0b.md. "f16" is for the complex half floats of NISAR files.
 hdf5 = { package = "hdf5-metno", version = "0.15.5", default-features = false, features = ["complex", "f16"], optional = true }
 num-complex = "0.4"
+png = "0.18"
 rayon = "1"
 rustfft = "6.4.1"
+# GeoTIFF heights only, so just the compression schemes they come in.
+tiff = { version = "0.10", default-features = false, features = ["deflate", "lzw"] }
 
 # The reference processor is unusably slow unoptimised; tests inherit this.
 [profile.dev]

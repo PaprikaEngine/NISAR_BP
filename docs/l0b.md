@@ -1,8 +1,9 @@
 # NISAR L0B (RRSD) products
 
 What `src/l0b.rs` assumes about the format, where each item comes from, and what
-real data will need that is not modelled yet. **No real product has been read so
-far**, only simulated ones by JPL (see "Checks").
+real data need beyond it. Besides simulated products by JPL, one real product has
+been read, focused and compared with the official image: see "Checks" and
+[real-data.md](real-data.md).
 
 ## Use
 
@@ -73,8 +74,9 @@ complex `f32` and `f16` without a table; so does this one.
 
 The down-conversion refers to the opening of the receive window, so the phase
 jumps whenever the window moves, about every 10 s. `basebandPhaseCorrection`
-removes this. **It is absent from the files T**, so it has only been tested with
-files written by this project. If a real file lacks it, apertures that span such a
+removes this. **It is absent from the files T**, and constant in the real file, whose
+window never moves, so its effect has only been tested with files written by this
+project. If a real file lacks it, apertures that span such a
 change will be degraded.
 
 ### Range
@@ -125,32 +127,45 @@ along track and 6 mm across track from the position in isce3's
 confirms the range reference, time base, frame of the orbit, signs of phase and
 chirp, and the decoding.
 
+One real file has been read (cycle 38, December 2026; 20 + 5 MHz, HH and HV). Its
+layout is as described here. Focused, it agrees with the official RSLC product to
+0.04 m. `tests/real_data.rs` repeats a small part of this if the files are there.
+Peculiar to it:
+
+- The first 615 pulses have `calType` 255 and no valid sub-swath (both ends are
+  4294967295), but samples that are not zero. `pulseHasValidSamples` is true for them.
+- `chirpWaveform` equals the analytic chirp, sampled symmetrically about its middle.
+- `orbitType` is `FOE`, a forecast, 20 m off along track.
+
 ## Not confirmed
 
-- Anything on a real file: chunk sizes, fill values, string types, order of size.
-- `basebandPhaseCorrection`, `pulseHasValidSamples` and `isReceiveOnly` in a file
-  not written here. For `pulseHasValidSamples`, booleans and 8-bit integers are
+- `basebandPhaseCorrection` where the receive window moves, `pulseHasValidSamples`
+  other than true, and `isReceiveOnly` other than false, in a file not written here. For `pulseHasValidSamples`, booleans and 8-bit integers are
   accepted.
 - `_FillValue` on the samples. I `share/nisar/examples/alos_to_nisar_l0b.py` writes
   one; the reader ignores it. `l0b_info` shows it.
 - Dual-band and quad-polarised products; none was available.
-- That a real `centerFrequency` is the centre of the recorded band.
 - S-band products beyond the group name.
 
 Diagnostic mode 2 (a third dimension for the receivers) is refused.
 
-## Not modelled, but needed for real data
+## Needed for real data, but not in the reader
+
+`src/focus.rs` adds exact timing, the dry troposphere, the range delay from an RSLC
+product, the beam direction, terrain and the weights of the pulses. Still missing are
+the ionosphere, the antenna pattern, and the removal of the calibration tone and of
+interference.
 
 | Effect | What the product provides | Remark |
 |---|---|---|
-| Quality of the orbit | `orbit/orbitType`; also the letter before the last two fields of the file name (P precise, M medium, N near real-time, F forecast, T telemetry) | A name ending in `_F_J_001.h5` means a *forecast* orbit. S 2.2: the L1 processor normally uses better, separate orbit files. Reading those is still to be written; `Orbit::new` takes any state vectors. |
+| Quality of the orbit | `orbit/orbitType`; also the letter before the last two fields of the file name (P precise, M medium, N near real-time, F forecast, T telemetry) | A name ending in `_F_J_001.h5` means a *forecast* orbit. S 2.2: the L1 processor normally uses better, separate orbit files. `RslcFile::orbit` reads that of an RSLC product; reading orbit files is still to be written. |
 | Antenna phase centre | the orbit is said to be that of the phase centre (S 4.5.1); `lowRateTelemetry/attitude/quaternions` rotate from antenna to ECEF axes | No lever arm is given, and isce3's focus.py applies none that I found. Orbits from elsewhere may refer to another point. |
-| Motion between transmission and reception | nothing needed | The back-projector assumes stop-and-go. Evaluating the orbit at the transmit time plus half the two-way delay of the scene centre (`Orbit::trajectory`) is enough for one target; without it, the target of T is 21.8 m off along track. What remains over a wide swath has not been evaluated. isce3 solves for the delay per pixel (`cxx/isce3/focus/BistaticDelay.icc`). |
-| Troposphere | nothing | Metres of range delay. isce3 has a simple model, `dry_troposphere_model: tsx`. |
+| Motion between transmission and reception | nothing needed | Handled by `Timing::LightTime`. Stop-and-go puts the image 23 m off along track. isce3 solves for the delay per pixel (`cxx/isce3/focus/BistaticDelay.icc`). |
+| Troposphere | nothing | Metres of range delay. `geolocation::dry_troposphere` is isce3's simple model, `dry_troposphere_model: tsx`. |
 | Ionosphere | nothing | Significant at L band. |
 | Electronic delay | nothing in S. (T has `rangeDelayAdjustment`, zero, which S lacks.) | isce3 takes a range delay per bandwidth and polarisation from an external calibration file (`share/nisar/schemas/rslc_calibration.yaml`). |
-| Antenna pattern, receive beams | attitude; `RD`, `WD`, `WL`, `listOfRxTRMs`, `chirpCorrelator`, `txPhase`, `caltone` | No weighting by the beam in the back-projector yet, so all pulses given count, with or without the pixel in the beam. The patterns themselves are external. |
+| Antenna pattern, receive beams | attitude; `RD`, `WD`, `WL`, `listOfRxTRMs`, `chirpCorrelator`, `txPhase`, `caltone` | The beam is 0.9° off the normal in azimuth, which only isce3 says. The patterns themselves are external. |
 | Calibration tone, interference | `caltone` | isce3 removes both from the raw data before compression. |
-| Terrain height | nothing | Pixels need heights above WGS84, not above sea level. |
-| Varying pulse intervals | exact times per pulse | Handled by back-projection, except for the uneven weight of the pulses. |
+| Terrain height | nothing | Pixels need heights above WGS84, not above sea level: `dem::Terrain`. |
+| Varying pulse intervals | exact times per pulse | Handled by back-projection; `focus::Balance` evens out the weights. |
 | Leap seconds | nothing | Ignored, as in isce3. |

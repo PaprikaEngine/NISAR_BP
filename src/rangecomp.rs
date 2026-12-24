@@ -53,6 +53,7 @@ use rustfft::FftPlanner;
 use crate::{
     data::{RangeAxis, RangeCompressedData},
     geometry::SPEED_OF_LIGHT,
+    math::bessel_i0,
     sim::RangeWindow,
 };
 
@@ -136,6 +137,22 @@ pub struct Replica {
     pub start: f64,
     /// Sampling rate, Hz; it must equal that of the raw data.
     pub sample_rate: f64,
+}
+
+impl Replica {
+    /// The pulse tapered in time by a Kaiser window of parameter `beta` over its
+    /// samples. As a linear FM pulse sweeps the band at a constant rate, this shapes
+    /// its spectrum, and with it the compressed response, in much the same way. NISAR's
+    /// RSLC products are focused with a replica of this kind (`apply_window` in
+    /// isce3's `focus.py`), with `beta` 1.6.
+    pub fn with_kaiser_taper(mut self, beta: f64) -> Self {
+        let last = self.samples.len().saturating_sub(1).max(1) as f64;
+        for (k, sample) in self.samples.iter_mut().enumerate() {
+            let x = 2.0 * k as f64 / last - 1.0;
+            *sample *= bessel_i0(beta * (1.0 - x * x).max(0.0).sqrt()) / bessel_i0(beta);
+        }
+        self
+    }
 }
 
 /// Weighting of the range spectrum, with the semantics of [`RangeWindow`]: the

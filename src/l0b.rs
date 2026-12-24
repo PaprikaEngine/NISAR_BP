@@ -48,7 +48,9 @@ use hdf5::{
 use num_complex::Complex32;
 use rayon::prelude::*;
 
+pub use crate::geolocation::LookSide;
 use crate::{
+    geolocation::Attitude,
     geometry::{SPEED_OF_LIGHT, Vec3},
     orbit::{Orbit, StateVector},
     rangecomp::{Chirp, ChirpDirection, RawData, ReceiveWindow},
@@ -65,6 +67,7 @@ pub mod paths {
     pub const IDENTIFICATION: &str = "identification";
     pub const SWATHS: &str = "RRSD/swaths";
     pub const ORBIT: &str = "RRSD/lowRateTelemetry/orbit";
+    pub const ATTITUDE: &str = "RRSD/lowRateTelemetry/attitude";
 
     // In the identification group.
     pub const LOOK_DIRECTION: &str = "lookDirection";
@@ -99,6 +102,9 @@ pub mod paths {
     pub const PULSE_VALID: &str = "pulseHasValidSamples";
     /// Attribute of the samples.
     pub const RECEIVE_ONLY: &str = "isReceiveOnly";
+
+    // In the attitude group, besides the time.
+    pub const QUATERNIONS: &str = "quaternions";
 
     // In the orbit group.
     pub const TIME: &str = "time";
@@ -146,9 +152,9 @@ impl std::error::Error for L0bError {
     }
 }
 
-type Result<T> = std::result::Result<T, L0bError>;
+pub(crate) type Result<T> = std::result::Result<T, L0bError>;
 
-fn unexpected(path: &str, reason: impl Into<String>) -> L0bError {
+pub(crate) fn unexpected(path: &str, reason: impl Into<String>) -> L0bError {
     L0bError::Unexpected {
         path: path.into(),
         reason: reason.into(),
@@ -156,7 +162,7 @@ fn unexpected(path: &str, reason: impl Into<String>) -> L0bError {
 }
 
 /// For `map_err`.
-fn failed(path: &str) -> impl Fn(hdf5::Error) -> L0bError + '_ {
+pub(crate) fn failed(path: &str) -> impl Fn(hdf5::Error) -> L0bError + '_ {
     |source| L0bError::Hdf5 {
         path: path.into(),
         source,
@@ -172,11 +178,11 @@ fn first_missing(file: &File, path: &str) -> Option<String> {
         .map(String::from)
 }
 
-fn exists(file: &File, path: &str) -> bool {
+pub(crate) fn exists(file: &File, path: &str) -> bool {
     first_missing(file, path).is_none()
 }
 
-fn dataset(file: &File, path: &str) -> Result<Dataset> {
+pub(crate) fn dataset(file: &File, path: &str) -> Result<Dataset> {
     if let Some(missing) = first_missing(file, path) {
         return Err(L0bError::Missing {
             path: path.into(),
@@ -186,7 +192,7 @@ fn dataset(file: &File, path: &str) -> Result<Dataset> {
     file.dataset(path).map_err(failed(path))
 }
 
-fn optional<T>(result: Result<T>) -> Result<Option<T>> {
+pub(crate) fn optional<T>(result: Result<T>) -> Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
         Err(L0bError::Missing { .. }) => Ok(None),
@@ -195,7 +201,7 @@ fn optional<T>(result: Result<T>) -> Result<Option<T>> {
 }
 
 /// A dataset with one element, whether scalar or an array.
-fn scalar<T: H5Type + Copy>(file: &File, path: &str) -> Result<T> {
+pub(crate) fn scalar<T: H5Type + Copy>(file: &File, path: &str) -> Result<T> {
     let data = dataset(file, path)?;
     if data.size() != 1 {
         let reason = format!("expected one value, the shape is {:?}", data.shape());
@@ -205,7 +211,7 @@ fn scalar<T: H5Type + Copy>(file: &File, path: &str) -> Result<T> {
 }
 
 /// A numeric scalar that has to be finite.
-fn number(file: &File, path: &str) -> Result<f64> {
+pub(crate) fn number(file: &File, path: &str) -> Result<f64> {
     let value: f64 = scalar(file, path)?;
     if value.is_finite() {
         Ok(value)
@@ -215,7 +221,7 @@ fn number(file: &File, path: &str) -> Result<f64> {
 }
 
 /// A whole vector, of length `len` if given.
-fn vector<T: H5Type>(file: &File, path: &str, len: Option<usize>) -> Result<Vec<T>> {
+pub(crate) fn vector<T: H5Type>(file: &File, path: &str, len: Option<usize>) -> Result<Vec<T>> {
     let data = dataset(file, path)?;
     let shape = data.shape();
     if shape.len() != 1 || len.is_some_and(|len| shape[0] != len) {
@@ -253,7 +259,7 @@ pub fn read_strings(data: &Container) -> std::result::Result<Vec<String>, hdf5::
     }
 }
 
-fn string(file: &File, path: &str) -> Result<String> {
+pub(crate) fn string(file: &File, path: &str) -> Result<String> {
     let data = dataset(file, path)?;
     let values = read_strings(&data).map_err(failed(path))?;
     values
@@ -263,7 +269,7 @@ fn string(file: &File, path: &str) -> Result<String> {
 }
 
 /// Epoch in the `units` attribute of a time dataset.
-fn epoch(file: &File, path: &str) -> Result<UtcTime> {
+pub(crate) fn epoch(file: &File, path: &str) -> Result<UtcTime> {
     let data = dataset(file, path)?;
     let name = format!("{path}@{}", paths::UNITS);
     if !data
@@ -283,13 +289,6 @@ fn epoch(file: &File, path: &str) -> Result<UtcTime> {
         .map_err(failed(&name))?;
     UtcTime::from_units(units.first().map_or("", String::as_str))
         .map_err(|e| unexpected(&name, e.to_string()))
-}
-
-/// Side of the track the radar looks to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LookSide {
-    Left,
-    Right,
 }
 
 /// An image: frequency band and polarisation. Displays as e.g. `A/HV`.
@@ -349,18 +348,8 @@ impl L0bFile {
     }
 
     pub fn look_side(&self) -> Result<LookSide> {
-        let side = self.identification(paths::LOOK_DIRECTION)?;
-        match side.to_ascii_lowercase().as_str() {
-            "left" => Ok(LookSide::Left),
-            "right" => Ok(LookSide::Right),
-            _ => {
-                let path = format!("{}/{}", paths::IDENTIFICATION, paths::LOOK_DIRECTION);
-                Err(unexpected(
-                    &self.path(&path),
-                    format!("unknown side {side:?}"),
-                ))
-            }
-        }
+        let path = format!("{}/{}", paths::IDENTIFICATION, paths::LOOK_DIRECTION);
+        read_look_side(&self.file, &self.path(&path))
     }
 
     /// The images in the product, found by the names of the groups.
@@ -415,33 +404,64 @@ impl L0bFile {
     /// The positions are those of the antenna phase centre, in ECEF, according to
     /// the specification (section 4.5.1).
     pub fn orbit(&self, epoch: UtcTime) -> Result<Orbit> {
-        let group = self.path(paths::ORBIT);
-        let path = |name| format!("{group}/{name}");
-        let time_path = path(paths::TIME);
-        let times: Vec<f64> = vector(&self.file, &time_path, None)?;
-        let offset = self::epoch(&self.file, &time_path)?.seconds_since(epoch);
-        let triplets = |name| -> Result<Vec<f64>> {
-            let path = path(name);
-            let data = dataset(&self.file, &path)?;
-            if data.shape() != [times.len(), 3] {
-                let expected = [times.len(), 3];
-                let reason = format!("expected shape {expected:?}, it is {:?}", data.shape());
-                return Err(unexpected(&path, reason));
-            }
-            data.read_raw().map_err(failed(&path))
-        };
-        let (positions, velocities) = (triplets(paths::POSITION)?, triplets(paths::VELOCITY)?);
-        let vectors = times
-            .iter()
-            .zip(positions.as_chunks().0.iter().zip(velocities.as_chunks().0))
-            .map(|(&time, (&[x, y, z], &[vx, vy, vz]))| StateVector {
-                time: time + offset,
-                position: Vec3::new(x, y, z),
-                velocity: Vec3::new(vx, vy, vz),
-            })
-            .collect();
-        Orbit::new(vectors).map_err(|e| unexpected(&group, e.to_string()))
+        read_orbit(&self.file, &self.path(paths::ORBIT), epoch)
     }
+
+    /// The orientation of the antenna, with times in seconds since `epoch`.
+    pub fn attitude(&self, epoch: UtcTime) -> Result<Attitude> {
+        read_attitude(&self.file, &self.path(paths::ATTITUDE), epoch)
+    }
+}
+
+pub(crate) fn read_look_side(file: &File, path: &str) -> Result<LookSide> {
+    let side = string(file, path)?;
+    match side.to_ascii_lowercase().as_str() {
+        "left" => Ok(LookSide::Left),
+        "right" => Ok(LookSide::Right),
+        _ => Err(unexpected(path, format!("unknown side {side:?}"))),
+    }
+}
+
+/// `[n, N]` numbers.
+fn rows<const N: usize>(file: &File, path: &str, n: usize) -> Result<Vec<[f64; N]>> {
+    let data = dataset(file, path)?;
+    if data.shape() != [n, N] {
+        let reason = format!("expected shape {:?}, it is {:?}", [n, N], data.shape());
+        return Err(unexpected(path, reason));
+    }
+    let values: Vec<f64> = data.read_raw().map_err(failed(path))?;
+    Ok(values.as_chunks().0.to_vec())
+}
+
+/// Reads a group with `time`, `position` and `velocity`.
+pub(crate) fn read_orbit(file: &File, group: &str, epoch: UtcTime) -> Result<Orbit> {
+    let path = |name| format!("{group}/{name}");
+    let time_path = path(paths::TIME);
+    let times: Vec<f64> = vector(file, &time_path, None)?;
+    let offset = self::epoch(file, &time_path)?.seconds_since(epoch);
+    let positions = rows(file, &path(paths::POSITION), times.len())?;
+    let velocities = rows(file, &path(paths::VELOCITY), times.len())?;
+    let vectors = times
+        .iter()
+        .zip(positions.iter().zip(&velocities))
+        .map(|(&time, (&[x, y, z], &[vx, vy, vz]))| StateVector {
+            time: time + offset,
+            position: Vec3::new(x, y, z),
+            velocity: Vec3::new(vx, vy, vz),
+        })
+        .collect();
+    Orbit::new(vectors).map_err(|e| unexpected(group, e.to_string()))
+}
+
+/// Reads a group with `time` and `quaternions`.
+pub(crate) fn read_attitude(file: &File, group: &str, epoch: UtcTime) -> Result<Attitude> {
+    let path = |name| format!("{group}/{name}");
+    let time_path = path(paths::TIME);
+    let times: Vec<f64> = vector(file, &time_path, None)?;
+    let offset = self::epoch(file, &time_path)?.seconds_since(epoch);
+    let quaternions = rows(file, &path(paths::QUATERNIONS), times.len())?;
+    let samples = times.iter().map(|t| t + offset).zip(quaternions).collect();
+    Attitude::new(samples).ok_or_else(|| unexpected(&time_path, "too few or not increasing"))
 }
 
 /// How samples are stored.

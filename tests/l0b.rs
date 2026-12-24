@@ -19,15 +19,19 @@ use nisar_bp::{
     analysis::{AxisResponse, CutSpec, IdealResponse, ResolutionCells, measure_point_target},
     bp_cpu::backproject,
     data::RangeAxis,
-    geometry::{SPEED_OF_LIGHT, Trajectory, Vec3},
+    focus::{Backend, Balance, Centroid, Focuser, GeographicGrid, Grid, RangeFilter, Settings},
+    geolocation::{ConstantHeight, time_at_sine},
+    geometry::{SPEED_OF_LIGHT, Timing, Trajectory, Vec3},
     grid::{GroundPatch, LocalFrame, Surface},
     interp::SincInterpolator,
     l0b::{CalType, ChannelId, L0bError, L0bFile, LookSide, ReadOptions, SampleEncoding},
     orbit::{Orbit, StateVector, WGS84},
     params::RadarParams,
     rangecomp::{Chirp, ChirpDirection, RawData, ReceiveWindow, compress},
-    raw_sim::{RawSimConfig, simulate_raw},
+    raw_sim::{RawSimConfig, simulate_raw_with},
+    rslc::{RadarGrid, RslcFile},
     sim::{AzimuthPattern, PointTarget, RangeWindow},
+    utc::UtcTime,
 };
 use num_complex::{Complex32, Complex64};
 
@@ -306,6 +310,10 @@ struct Scene {
 
 /// A point target seen by `n` pulses at varying intervals.
 fn scene(n: usize, direction: ChirpDirection, encoding: Encoding) -> Scene {
+    scene_with(n, direction, encoding, Timing::StopAndGo)
+}
+
+fn scene_with(n: usize, direction: ChirpDirection, encoding: Encoding, timing: Timing) -> Scene {
     let params = RadarParams::default();
     let ground = ground(params.look_angle);
     let mut time = MIDDLE - 0.5 * n as f64 / params.prf;
@@ -347,7 +355,7 @@ fn scene(n: usize, direction: ChirpDirection, encoding: Encoding) -> Scene {
         pattern: AzimuthPattern::Isotropic,
     };
     let target = PointTarget::unit(ground.point(TARGET.0, TARGET.1));
-    let raw = simulate_raw(&trajectory, &[target], window, &config);
+    let raw = simulate_raw_with(&trajectory, &[target], window, &config, timing);
 
     // A jump whenever the receive window would have moved.
     let phase = |i: usize| Complex32::cis((2.0 * PI * noise(i / 500)) as f32);
@@ -771,4 +779,178 @@ fn not_a_product() {
     drop(File::create(&path).unwrap());
     let error = L0bFile::open(path.as_ref()).unwrap_err().to_string();
     assert!(error.contains("/science/LSAR"), "{error}");
+}
+
+// ---------------------------------------------------------------------------
+// The whole chain, as for real data
+
+/// Exact timing, varying intervals, transmit gaps, and a start without valid
+/// samples: a target of unit amplitude comes out as such, at its place, on a
+/// geographic and on a radar grid.
+#[test]
+fn focuser_end_to_end() {
+    const START: usize = 200;
+    let mut scene = scene_with(
+        PULSES,
+        ChirpDirection::Down,
+        Encoding::Table,
+        Timing::LightTime,
+    );
+    let p = &mut scene.product;
+    let window = *p.raw.window();
+    let m = window.len;
+    let mut samples: Vec<Complex32> = (0..PULSES).flat_map(|n| p.raw.pulse(n).to_vec()).collect();
+    let (mut first, mut second) = (Vec::new(), Vec::new());
+    for n in 0..PULSES {
+        let row = &mut samples[n * m..][..m];
+        let start = (noise(n + 50) * 1.5 * m as f64) as usize;
+        let gap = start.min(m)..(start + 150).min(m);
+        row[gap.clone()].fill(Complex32::new(1.9, -1.9));
+        if n < START {
+            // As in the first 0.3 s of a real file.
+            row.fill(Complex32::new(1.9, -1.9));
+            p.cal_type[n] = 255;
+            first.push([u32::MAX; 2]);
+            second.push([u32::MAX; 2]);
+            continue;
+        }
+        first.push([0, gap.start as u32]);
+        second.push([gap.end as u32, m as u32]);
+    }
+    p.valid = vec![first, second];
+    p.raw = RawData::new(samples, window, p.raw.wavelength());
+
+    let path = write(p, "focuser");
+    let file = L0bFile::open(path.as_ref()).unwrap();
+    let channel = file.channel(HV).unwrap();
+    let orbit = file.orbit(channel.epoch()).unwrap();
+    let side = file.look_side().unwrap();
+    let target = scene.ground.point(TARGET.0, TARGET.1);
+    let place = WGS84.to_geodetic(target);
+    let height = ConstantHeight(place.height);
+
+    let settings = |balance| Settings {
+        azimuth_resolution: 9.0,
+        range_filter: RangeFilter::Kaiser(0.0),
+        troposphere: false,
+        balance,
+        ..Settings::nisar(Centroid::Doppler(0.0))
+    };
+    const HALF: usize = 8;
+    let size = 2 * HALF + 1;
+    let step = 2e-5; // degrees, 2 m
+    let geographic = Grid::Geographic(GeographicGrid {
+        north: place.latitude.to_degrees() + HALF as f64 * step,
+        west: place.longitude.to_degrees() - HALF as f64 * step,
+        latitude_spacing: step,
+        longitude_spacing: step,
+        rows: size,
+        columns: size,
+    });
+    let time = time_at_sine(&orbit, target, 0.0, MIDDLE).unwrap();
+    let range = orbit.state(time).unwrap().position.distance(target);
+    let interval = 3e-4;
+    let radar = Grid::Radar(RadarGrid {
+        first_time: time - HALF as f64 * interval,
+        line_interval: interval,
+        lines: size,
+        near_range: range - HALF as f64 * 2.0,
+        range_spacing: 2.0,
+        samples: size,
+    });
+
+    let image = |grid: &Grid, balance| {
+        let pixels = grid
+            .pixels((0..size, 0..size), &orbit, side, &height)
+            .unwrap();
+        let middle = pixels[HALF * size + HALF];
+        assert!(middle.distance(target) < 1e-3, "geolocation");
+        let focuser = Focuser::new(&channel, &orbit, settings(balance)).unwrap();
+        let block = focuser.focus(&Backend::Cpu, &pixels).unwrap();
+        assert!(block.coverage.iter().all(|&c| c == 1.0));
+        block.image
+    };
+    for (name, grid) in [("geographic", &geographic), ("radar", &radar)] {
+        let image = image(grid, Balance::Gaps);
+        let at = |row: usize, column: usize| image[row * size + column].norm();
+        let peak = image[HALF * size + HALF];
+        // Vertex of the parabola through the middle and its neighbours, pixels.
+        let vertex = |a: f64, b: f64, c: f64| 0.5 * (a - c) / (a - 2.0 * b + c);
+        let rows = vertex(at(HALF - 1, HALF), at(HALF, HALF), at(HALF + 1, HALF));
+        let columns = vertex(at(HALF, HALF - 1), at(HALF, HALF), at(HALF, HALF + 1));
+        println!(
+            "{name}: amplitude {:.4}, phase {:+.1e}, off by {rows:+.4}, {columns:+.4} pixels",
+            peak.norm(),
+            peak.arg()
+        );
+        assert!((peak.norm() - 1.0).abs() < 0.02);
+        assert!(peak.arg().abs() < 0.01);
+        assert!(rows.abs() < 0.03 && columns.abs() < 0.03);
+    }
+    // The amplitude lost in the gaps is missing without the compensation.
+    let raw = image(&geographic, Balance::None)[HALF * size + HALF].norm();
+    println!("without compensation of the gaps: amplitude {raw:.4}");
+    assert!(raw < 0.95);
+
+    // Pixels the beam saw before and after the recording are not covered.
+    let focuser = Focuser::new(&channel, &orbit, settings(Balance::Gaps)).unwrap();
+    let state = orbit.state(MIDDLE).unwrap();
+    let ahead = state.velocity.normalized();
+    let far = [target - ahead * 60e3, target + ahead * 60e3];
+    for x in far {
+        let block = focuser.focus(&Backend::Cpu, &[x]).unwrap();
+        assert_eq!((block.coverage[0], block.image[0].norm()), (0.0, 0.0));
+    }
+}
+
+/// The parts of an RSLC product that are read.
+#[test]
+fn rslc_products_are_read() {
+    let path = TempFile::new("rslc");
+    let file = File::create(&path).unwrap();
+    let group = |name: &str| file.create_group(&format!("{BAND}/RSLC/{name}")).unwrap();
+    let swaths = group("swaths");
+    let times: Vec<f64> = (0..5).map(|i| 100.0 + 0.5 * f64::from(i)).collect();
+    // A day before the epoch asked for below.
+    put_time(&swaths, "zeroDopplerTime", &times, ORBIT_EPOCH);
+    let a = group("swaths/frequencyA");
+    put(&a, "slantRange", &[3], &[9e5, 9e5 + 6.0, 9e5 + 12.0]);
+    put_scalar(&a, "processedCenterFrequency", 1.229e9);
+    let pixels: Vec<Complex32> = (0..15).map(|i| Complex32::new(i as f32, -1.0)).collect();
+    put(&a, "HV", &[5, 3], &pixels);
+    let mask: Vec<u16> = (0..15)
+        .map(|i| if i % 2 == 0 { 512 } else { 256 })
+        .collect();
+    put(&a, "inputDataExceptionMask", &[5, 3], &mask);
+    let calibration = group("metadata/calibrationInformation/frequencyA");
+    put_scalar(&calibration, "commonDelay", -53.0);
+    let own = calibration.create_group("HV").unwrap();
+    put_scalar(&own, "differentialDelay", 0.5);
+    let table = group("metadata/processingInformation/parameters/frequencyA");
+    put_time(&table, "zeroDopplerTime", &[100.0, 102.0], ORBIT_EPOCH);
+    put(&table, "slantRange", &[2], &[9e5, 9.1e5]);
+    put(
+        &table,
+        "dopplerCentroid",
+        &[2, 2],
+        &[0.0, 10.0, 100.0, 110.0],
+    );
+    drop(file);
+
+    let epoch: UtcTime = "2026-12-24T00:00:00".parse().unwrap();
+    let rslc = RslcFile::open(path.as_ref()).unwrap();
+    let grid = rslc.grid('A', epoch).unwrap();
+    assert_eq!((grid.lines, grid.samples), (5, 3));
+    assert!((grid.time(1) - (100.5 - DAY)).abs() < 1e-9);
+    assert!((grid.window(1..3, 2..3).range(0) - 900_012.0).abs() < 1e-6);
+    assert_eq!(rslc.range_delay('A', "HV").unwrap(), -52.5);
+    let doppler = rslc.doppler('A', epoch).unwrap();
+    assert!((doppler.value(101.0 - DAY, 9.05e5) - 55.0).abs() < 1e-9);
+    // Beyond the table, the nearest value.
+    assert!((doppler.value(500.0, 0.0) - 100.0).abs() < 1e-9);
+    let part = rslc.read('A', "HV", 1..3, 1..3).unwrap();
+    assert_eq!(part, [pixels[4], pixels[5], pixels[7], pixels[8]]);
+    let full = rslc.fully_focused('A', "HV", 1..2, 0..3).unwrap().unwrap();
+    assert_eq!(full, [false, true, false]);
+    assert!(rslc.read('A', "HV", 4..6, 0..3).is_err());
 }

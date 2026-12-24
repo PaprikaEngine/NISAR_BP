@@ -14,6 +14,10 @@ Back-projection processing for NISAR, written in Rust with Vulkan (ash).
 - Both correct for the motion of the platform during the round trip, select the
   pulses for each pixel by an azimuth beam (width, squint, window), and normalise,
   if asked to (`src/aperture.rs`).
+- Focuses real NISAR L0B products, on a map or radar grid. On one acquisition the
+  image agrees with the official RSLC product to 0.04 m, with a coherence of 0.98
+  over land. Antenna pattern, interference and calibration are not handled:
+  [docs/real-data.md](docs/real-data.md).
 - Impulse-response analysis: peak position, -3 dB width, PSLR and ISLR along
   both ground axes. `src/analysis.rs` defines them.
 
@@ -31,6 +35,17 @@ cargo run -- bench                                      # speed of GPU and CPU
 cargo run -- bench --pulses 40000 --grid 160 --beamwidth 1.1
 cargo run -- help                                       # all options
 cargo test -- --nocapture                               # tests, with measured values
+```
+
+Real products need the feature `hdf5` (see [docs/l0b.md](docs/l0b.md)):
+
+```sh
+cargo run --release --features hdf5 -- focus --input L0B.h5 --rslc RSLC.h5 \
+    --box 30.715,130.975,30.745,131.01 --spacing 0.00005 \
+    --dem dem.tif --geoid geoid.tif --output out        # latitude and longitude
+cargo run --release --features hdf5 -- focus --input L0B.h5 --rslc RSLC.h5 \
+    --radar-grid 7000:7512,24400:24912 --output patch   # grid of the RSLC
+cargo run --release --features hdf5 -- compare --image patch --rslc RSLC.h5
 ```
 
 Run these inside the container (`docker compose run --rm dev ...`) or natively, see
@@ -58,13 +73,16 @@ slightly below the theoretical values.
 
 ### Known simplifications
 
+These concern `simulate` and the library's defaults; `focus` is described in
+[docs/real-data.md](docs/real-data.md).
+
 - By default everything is stop-and-go, every pulse contributes to every pixel, and
   the library's output is not normalised. Real data need `--timing exact` and
   `--beamwidth`, or `BackprojectionConfig::for_beam`: stop-and-go displaces the image
   by some 22 m along track.
 - The processed beam is defined by the velocity and one squint angle for all ranges.
-  Antenna attitude, the lever arm of the phase centre and the estimation of the
-  Doppler centroid are missing.
+  The lever arm of the phase centre and the estimation of the Doppler centroid from
+  the data are missing.
 - The simulated ground is a plane or a sphere, without terrain, and the atmosphere
   delays nothing.
 - The simulators neglect the Doppler shift within a pulse. In reality it displaces
@@ -72,7 +90,6 @@ slightly below the theoretical values.
 - The range band is assumed to be centred on zero frequency.
 - Range compression discards the lags at which the pulse only partly overlaps the
   receive window.
-- No input from products yet: all data are simulated, without noise.
 
 ## Vulkan back-projector
 
