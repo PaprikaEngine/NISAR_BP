@@ -6,7 +6,11 @@ use num_complex::Complex64;
 use rayon::prelude::*;
 
 use crate::{
-    data::RangeCompressedData, geometry::Vec3, grid::GroundGrid, image::ComplexImage,
+    aperture::{BackprojectionConfig, Normalisation, Track},
+    data::RangeCompressedData,
+    geometry::{Trajectory, Vec3},
+    grid::GroundGrid,
+    image::ComplexImage,
     interp::SincInterpolator,
 };
 
@@ -21,7 +25,9 @@ use crate::{
 ///   the pulses whose beam contains the pixel.
 /// - A pulse is left out for a pixel if the interpolation kernel does not lie
 ///   entirely within its range samples. Pixels never covered are zero.
-/// - Like the simulator, this assumes stop-and-go (see [`crate::sim`]).
+/// - This assumes stop-and-go (see [`crate::sim`]).
+///
+/// [`backproject_with`] has options for all of these but the second.
 ///
 /// # Panics
 /// If the number of positions differs from the number of pulses.
@@ -36,19 +42,66 @@ pub fn backproject(
         data.n_pulses(),
         "one antenna position per pulse"
     );
+    let track = Track::stationary(positions);
+    accumulate(data, &track, pixels, interpolator, Normalisation::None)
+}
+
+/// Back-projects `data` onto arbitrary `pixels` as `config` says.
+///
+/// For each pixel this is `Σ_n w_n · interp(pulse_n, R_n) · exp(+j 4π R_n / λ)`,
+/// possibly divided by `Σ_n w_n`. [`crate::aperture`] defines the ranges `R_n` and
+/// the weights `w_n`. Both sums omit the pulses that do not record the pixel, as in
+/// [`backproject`], which this equals for the default options.
+///
+/// # Panics
+/// If `trajectory` has another number of pulses than `data`. With a beam, also if
+/// it has fewer than two, if the platform does not move, or if the beam has no
+/// positive width.
+pub fn backproject_with(
+    data: &RangeCompressedData,
+    trajectory: &Trajectory,
+    pixels: &[Vec3],
+    interpolator: &SincInterpolator,
+    config: &BackprojectionConfig,
+) -> Vec<Complex64> {
+    assert_eq!(
+        trajectory.len(),
+        data.n_pulses(),
+        "one antenna position per pulse"
+    );
+    let track = Track::new(trajectory, data.range_axis(), config);
+    accumulate(data, &track, pixels, interpolator, config.normalisation)
+}
+
+fn accumulate(
+    data: &RangeCompressedData,
+    track: &Track,
+    pixels: &[Vec3],
+    interpolator: &SincInterpolator,
+    normalisation: Normalisation,
+) -> Vec<Complex64> {
     let axis = data.range_axis();
     let phase_per_metre = 4.0 * PI / data.wavelength();
     pixels
         .par_iter()
         .map(|&pixel| {
             let mut sum = Complex64::ZERO;
-            for (n, &position) in positions.iter().enumerate() {
-                let range = position.distance(pixel);
+            let mut weights = 0.0;
+            for n in track.pulses(pixel, 0.0) {
+                let weight = track.weight(n, pixel);
+                if weight == 0.0 {
+                    continue;
+                }
+                let range = track.range(n, pixel);
                 if let Some(echo) = interpolator.interpolate(data.pulse(n), axis.index(range)) {
-                    sum += echo * Complex64::cis(phase_per_metre * range);
+                    sum += echo * Complex64::cis(phase_per_metre * range) * weight;
+                    weights += weight;
                 }
             }
-            sum
+            match normalisation {
+                Normalisation::Weights if weights > 0.0 => sum / weights,
+                _ => sum,
+            }
         })
         .collect()
 }

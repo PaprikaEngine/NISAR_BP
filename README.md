@@ -5,12 +5,15 @@ Back-projection processing for NISAR, written in Rust with Vulkan (ash).
 ## Status
 
 - Point-target simulators, over a straight line above a plane or a circular orbit
-  above a spherical Earth: of range-compressed pulses, and of raw linear-FM
-  chirp echoes.
+  above a spherical Earth, at rest or rotating: of range-compressed pulses, and of
+  raw linear-FM chirp echoes. Echo delays are stop-and-go or exact.
 - Range compression by matched filtering, with an optional spectral window and
   optional equalisation of the chirp spectrum (`src/rangecomp.rs`).
 - CPU back-projector in `f64`, the reference.
 - Vulkan back-projector in `f32`, for any GPU (see below).
+- Both correct for the motion of the platform during the round trip, select the
+  pulses for each pixel by an azimuth beam (width, squint, window), and normalise,
+  if asked to (`src/aperture.rs`).
 - Impulse-response analysis: peak position, -3 dB width, PSLR and ISLR along
   both ground axes. `src/analysis.rs` defines them.
 
@@ -19,10 +22,13 @@ cargo run -- devices                                    # list Vulkan devices
 cargo run -- simulate                                   # table against theory
 cargo run -- simulate --trajectory orbit --bandwidth 80 --window hamming
 cargo run -- simulate --backend vulkan                  # also compares with the CPU
+cargo run -- simulate --trajectory earth-fixed --timing exact --beamwidth 0.8
+cargo run -- simulate --timing uncorrected              # what stop-and-go gets wrong
 cargo run -- simulate --input raw                       # from raw chirp echoes
 cargo run -- simulate --input raw --chirp down --pulse-duration 40 --window hamming
 cargo run -- simulate --input raw --window hamming --equalise
 cargo run -- bench                                      # speed of GPU and CPU
+cargo run -- bench --pulses 40000 --grid 160 --beamwidth 1.1
 cargo run -- help                                       # all options
 cargo test -- --nocapture                               # tests, with measured values
 ```
@@ -52,10 +58,17 @@ slightly below the theoretical values.
 
 ### Known simplifications
 
-- Stop-and-go: the platform stands still between transmission and reception.
-- No Earth rotation in the simulated scenes.
-- No per-pixel aperture selection: every pulse contributes to every pixel.
-- The output of the back-projector is not normalised.
+- By default everything is stop-and-go, every pulse contributes to every pixel, and
+  the library's output is not normalised. Real data need `--timing exact` and
+  `--beamwidth`, or `BackprojectionConfig::for_beam`: stop-and-go displaces the image
+  by some 22 m along track.
+- The processed beam is defined by the velocity and one squint angle for all ranges.
+  Antenna attitude, the lever arm of the phase centre and the estimation of the
+  Doppler centroid are missing.
+- The simulated ground is a plane or a sphere, without terrain, and the atmosphere
+  delays nothing.
+- The simulators neglect the Doppler shift within a pulse. In reality it displaces
+  the compressed echo by up to 0.12 m in range at 20 MHz and 25 µs.
 - The range band is assumed to be centred on zero frequency.
 - Range compression discards the lags at which the pulse only partly overlaps the
   receive window.

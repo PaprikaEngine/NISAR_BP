@@ -9,10 +9,13 @@
 //! be made from raw chirp echoes: [`raw_sim`] simulates those and [`rangecomp`]
 //! compresses them. [`analysis`] measures the focused point target.
 //!
-//! Simplifications: stop-and-go; no Earth rotation in the simulated [`scene`]s;
-//! every pulse contributes to every pixel; the images are not normalised; the
-//! range band is centred on zero frequency; range compression discards the lags
-//! at which the pulse only partly overlaps the receive window.
+//! By default simulators and back-projectors are stop-and-go, every pulse
+//! contributes to every pixel, and the images are not normalised.
+//! [`geometry::Timing`] and [`aperture::BackprojectionConfig`] change that.
+//!
+//! Simplifications: the antenna looks where the velocity says, there is no
+//! attitude; the range band is centred on zero frequency; range compression
+//! discards the lags at which the pulse only partly overlaps the receive window.
 //!
 //! # Conventions
 //!
@@ -23,6 +26,7 @@
 //! - Images are row-major, `[along-track][cross-track]`.
 
 pub mod analysis;
+pub mod aperture;
 pub mod bp_cpu;
 pub mod bp_vulkan;
 pub mod data;

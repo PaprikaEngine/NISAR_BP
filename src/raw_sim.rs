@@ -9,11 +9,14 @@
 //! sampling, so what little of the chirp's spectrum lies beyond the sampling
 //! rate aliases.
 //!
-//! # Stop-and-go approximation
+//! # Timing
 //!
-//! As in [`crate::sim`], the platform stands still at its pulse position from
-//! transmission to reception. In particular the range, and so the delay and the
-//! phase, is constant over the pulse, and there is no Doppler shift within it.
+//! As in [`crate::sim`], [`simulate_raw`] is stop-and-go and [`simulate_raw_with`]
+//! can solve for the true delay of each pulse. In both the delay is that of the
+//! centre of the pulse for all of it: there is no Doppler shift `f_D` within the
+//! pulse. In reality that shifts the compressed echo by `f_D / K` for a chirp rate
+//! `K`: by 0.12 m in range at the edges of the aperture (f_D = ±0.6 kHz) for 20 MHz
+//! and 25 µs. The phase at the true delay is not affected.
 
 use std::f64::consts::PI;
 
@@ -21,7 +24,7 @@ use num_complex::{Complex32, Complex64};
 use rayon::prelude::*;
 
 use crate::{
-    geometry::{SPEED_OF_LIGHT, Trajectory},
+    geometry::{SPEED_OF_LIGHT, Timing, Trajectory},
     rangecomp::{Chirp, RawData, ReceiveWindow},
     sim::{AzimuthPattern, PointTarget, RangeWindow, SimConfig},
 };
@@ -35,7 +38,7 @@ pub struct RawSimConfig {
     pub pattern: AzimuthPattern,
 }
 
-/// Simulates the raw echoes of `targets` as recorded in `window`.
+/// Simulates the raw echoes of `targets` as recorded in `window`, stop-and-go.
 ///
 /// Echoes, or parts of them, outside the window are lost.
 pub fn simulate_raw(
@@ -43,6 +46,18 @@ pub fn simulate_raw(
     targets: &[PointTarget],
     window: ReceiveWindow,
     config: &RawSimConfig,
+) -> RawData {
+    simulate_raw_with(trajectory, targets, window, config, Timing::StopAndGo)
+}
+
+/// [`simulate_raw`] with a choice of [`Timing`]. The range `R` of an echo is half
+/// the distance the pulse travels, `c τ / 2`.
+pub fn simulate_raw_with(
+    trajectory: &Trajectory,
+    targets: &[PointTarget],
+    window: ReceiveWindow,
+    config: &RawSimConfig,
+    timing: Timing,
 ) -> RawData {
     // Only the antenna pattern of the range-compressed simulator is needed.
     let antenna = SimConfig {
@@ -58,7 +73,7 @@ pub fn simulate_raw(
         .for_each(|(n, pulse)| {
             let mut sum = vec![Complex64::ZERO; window.len];
             for target in targets {
-                let range = trajectory.positions()[n].distance(target.position);
+                let range = trajectory.two_way_range(n, target.position, timing);
                 let weight = antenna.pattern_weight(trajectory, n, target.position);
                 let phase = -4.0 * PI * range / config.wavelength;
                 let echo = target.amplitude * weight * Complex64::cis(phase);

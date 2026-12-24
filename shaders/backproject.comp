@@ -12,16 +12,20 @@
 #define REAL double
 #define VEC2 dvec2
 #define VEC3 dvec3
+#define VEC4 dvec4
 #else
 #define REAL float
 #define VEC2 vec2
 #define VEC3 vec3
+#define VEC4 vec4
 #endif
 
 layout(local_size_x_id = 0) in;
 // Kernel length, and kernel rows per sample interval.
 layout(constant_id = 1) const uint TAPS = 32;
 layout(constant_id = 2) const uint PHASES = 512;
+// Whether to select and weight pulses by the azimuth beam.
+layout(constant_id = 3) const bool BEAM = false;
 
 struct Pixel {
     // Position relative to the centre of its tile, m.
@@ -31,7 +35,8 @@ struct Pixel {
 
 // Geometry of one pulse as seen from one tile centre.
 struct TilePulse {
-    // Unit vector from the antenna to the tile centre.
+    // Gradient of the range: the unit vector from the antenna to the tile centre,
+    // or nearly so if the antenna moves between transmission and reception.
     REAL ux, uy, uz;
     // 1 / R0, 1/m.
     REAL inv_r0;
@@ -43,12 +48,26 @@ struct TilePulse {
     int unused;
 };
 
+// Position in the azimuth beam, in units of its width, from its middle. Around the
+// tile centre it is offset + gradient . delta.
+struct TileBeam {
+    REAL gx, gy, gz;
+    REAL offset;
+    // 1 / change of the position from pulse to pulse.
+    REAL edge;
+};
+
 layout(std430, binding = 0) readonly buffer Echoes { vec2 echoes[]; };
 layout(std430, binding = 1) readonly buffer Pixels { Pixel pixels[]; };
 layout(std430, binding = 2) readonly buffer TilePulses { TilePulse tile_pulses[]; };
 // PHASES rows of TAPS (weight, difference to the next row).
 layout(std430, binding = 3) readonly buffer Kernel { vec2 kernel[]; };
-layout(std430, binding = 4) buffer Sums { VEC2 sums[]; };
+// Real and imaginary part, and the sum of the weights.
+layout(std430, binding = 4) buffer Sums { VEC4 sums[]; };
+// The next two are used only if BEAM. Laid out like tile_pulses.
+layout(std430, binding = 5) readonly buffer TileBeams { TileBeam tile_beams[]; };
+// First and end of the pulses to use for each tile. Entries of others are garbage.
+layout(std430, binding = 6) readonly buffer PulseRanges { uvec2 pulse_ranges[]; };
 
 layout(push_constant) uniform Push {
     REAL cycles_per_metre;  // 2 / wavelength
@@ -60,7 +79,7 @@ layout(push_constant) uniform Push {
     uint pulses_per_tile;   // stride of tile_pulses
     uint samples_per_pulse; // stride of echoes
     uint accumulate;        // 0: overwrite sums, 1: add to them
-    uint unused;
+    float taper;            // 1 - alpha of the raised-cosine azimuth window
 } pc;
 
 // (cos, sin) of 2 pi c.
@@ -102,8 +121,28 @@ void main() {
     REAL delta2 = dot(delta, delta);
     uint row = pixel.tile * pc.pulses_per_tile;
 
-    VEC2 sum = VEC2(0.0);
-    for (uint n = pc.first_pulse; n < pc.first_pulse + pc.n_pulses; ++n) {
+    uint begin = pc.first_pulse;
+    uint end = begin + pc.n_pulses;
+    if (BEAM) {
+        uvec2 used = pulse_ranges[pixel.tile];
+        begin = max(begin, used.x);
+        end = min(end, used.y);
+    }
+
+    VEC4 sum = VEC4(0.0);
+    for (uint n = begin; n < end; ++n) {
+        REAL weight = REAL(1.0);
+        if (BEAM) {
+            TileBeam b = tile_beams[row + n];
+            REAL q = abs(b.offset + dot(VEC3(b.gx, b.gy, b.gz), delta));
+            REAL covered = (REAL(0.5) - q) * b.edge + REAL(0.5);
+            if (!(covered > REAL(0.0))) {
+                continue;
+            }
+            REAL cosine = cis_cycles(min(q, REAL(0.5))).x;
+            weight = min(covered, REAL(1.0))
+                * (REAL(1.0) - REAL(pc.taper) * (REAL(1.0) - cosine));
+        }
         TilePulse t = tile_pulses[row + n];
 
         // dr = |R0 u + delta| - R0. With x = (R^2 - R0^2) / R0 this is
@@ -130,7 +169,7 @@ void main() {
         }
 
         VEC2 c = cis_cycles(t.cycles0 + fract(dr * pc.cycles_per_metre));
-        sum += VEC2(echo.x * c.x - echo.y * c.y, echo.x * c.y + echo.y * c.x);
+        sum += weight * VEC4(echo.x * c.x - echo.y * c.y, echo.x * c.y + echo.y * c.x, 1.0, 0.0);
     }
     sums[i] = pc.accumulate != 0 ? sums[i] + sum : sum;
 }

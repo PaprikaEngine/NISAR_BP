@@ -154,10 +154,7 @@ impl SpectralWindow {
         if x.abs() > 0.5 {
             return 0.0;
         }
-        match self.shape {
-            RangeWindow::Rectangular => 1.0,
-            RangeWindow::RaisedCosine { alpha } => alpha + (1.0 - alpha) * (2.0 * PI * x).cos(),
-        }
+        self.shape.weight(x)
     }
 }
 

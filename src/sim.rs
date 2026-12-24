@@ -1,11 +1,12 @@
 //! Point-target simulator producing range-compressed, basebanded pulses.
 //!
-//! # Stop-and-go approximation
+//! # Timing
 //!
-//! Each echo is computed as if the platform stood still at its pulse position
-//! from transmission to reception. In reality it moves some 45 m during the
-//! ~6 ms round trip. [`crate::bp_cpu`] makes the same approximation, so simulated
-//! data focus consistently; real data will need a correction.
+//! [`simulate`] computes each echo as if the platform stood still at its pulse
+//! position from transmission to reception ("stop-and-go"). In reality it moves
+//! some 45 m during the ~6 ms round trip. [`simulate_with`] can take that into
+//! account, exactly; see [`Trajectory::two_way_range`]. The back-projector has to
+//! be told to do so as well, see [`crate::aperture`].
 
 use std::f64::consts::PI;
 
@@ -14,7 +15,7 @@ use rayon::prelude::*;
 
 use crate::{
     data::{RangeAxis, RangeCompressedData},
-    geometry::{SPEED_OF_LIGHT, Trajectory, Vec3},
+    geometry::{SPEED_OF_LIGHT, Timing, Trajectory, Vec3},
     math::sinc,
     params::RadarParams,
 };
@@ -37,7 +38,8 @@ impl PointTarget {
     }
 }
 
-/// Weighting of the range spectrum over the bandwidth.
+/// Weighting of the range spectrum over the bandwidth, or of the azimuth aperture
+/// over the processed beam ([`crate::aperture::Beam`]).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum RangeWindow {
     /// Flat spectrum: a pure sinc response.
@@ -48,6 +50,14 @@ pub enum RangeWindow {
 }
 
 impl RangeWindow {
+    /// Weight at `x` bandwidths from the middle of the spectrum, `|x| <= 1/2`.
+    pub fn weight(self, x: f64) -> f64 {
+        match self {
+            Self::Rectangular => 1.0,
+            Self::RaisedCosine { alpha } => alpha + (1.0 - alpha) * (2.0 * PI * x).cos(),
+        }
+    }
+
     /// Range response at `x` resolution cells (`c / 2B`) from the peak, which is 1.
     pub fn response(self, x: f64) -> f64 {
         match self {
@@ -105,7 +115,7 @@ impl SimConfig {
     }
 }
 
-/// Simulates the range-compressed echoes of `targets`.
+/// Simulates the range-compressed echoes of `targets`, stop-and-go.
 ///
 /// A target of amplitude `a` at range `R` contributes
 /// `a · weight · response(r - R) · exp(-j 4π R / λ)` at range `r`. There is no
@@ -116,6 +126,18 @@ pub fn simulate(
     range_axis: RangeAxis,
     config: &SimConfig,
 ) -> RangeCompressedData {
+    simulate_with(trajectory, targets, range_axis, config, Timing::StopAndGo)
+}
+
+/// [`simulate`] with a choice of [`Timing`]. The range `R` of an echo is half the
+/// distance the pulse travels, `c τ / 2`.
+pub fn simulate_with(
+    trajectory: &Trajectory,
+    targets: &[PointTarget],
+    range_axis: RangeAxis,
+    config: &SimConfig,
+    timing: Timing,
+) -> RangeCompressedData {
     let cells_per_metre = 2.0 * config.bandwidth / SPEED_OF_LIGHT;
     let mut samples = vec![Complex32::ZERO; trajectory.len() * range_axis.len];
     samples
@@ -125,7 +147,7 @@ pub fn simulate(
             let echoes: Vec<(f64, Complex64)> = targets
                 .iter()
                 .map(|target| {
-                    let range = trajectory.positions()[n].distance(target.position);
+                    let range = trajectory.two_way_range(n, target.position, timing);
                     let weight = config.pattern_weight(trajectory, n, target.position);
                     let phase = -4.0 * PI * range / config.wavelength;
                     (range, target.amplitude * weight * Complex64::cis(phase))

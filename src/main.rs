@@ -8,10 +8,11 @@ use nisar_bp::{
         AxisResponse, CutSpec, IdealResponse, ImageDifference, ImpulseResponse, ResolutionCells,
         measure_point_target_with,
     },
+    aperture::{BackprojectionConfig, Beam, Normalisation},
     bp_cpu,
     bp_vulkan::{Precision, VulkanBackprojector, VulkanConfig},
     data::{RangeAxis, RangeCompressedData},
-    geometry::Vec3,
+    geometry::{Timing, Vec3},
     grid::GroundGrid,
     interp::SincInterpolator,
     params::RadarParams,
@@ -19,9 +20,9 @@ use nisar_bp::{
         Chirp, ChirpDirection, DEFAULT_PULSE_DURATION, ReceiveWindow, SpectralWindow, compress,
         compress_equalised,
     },
-    raw_sim::{RawSimConfig, simulate_raw},
+    raw_sim::{RawSimConfig, simulate_raw_with},
     scene::Scene,
-    sim::{AzimuthPattern, PointTarget, RangeWindow, SimConfig, simulate},
+    sim::{AzimuthPattern, PointTarget, RangeWindow, SimConfig, simulate_with},
     vulkan::{DeviceSelector, list_devices},
 };
 
@@ -31,12 +32,30 @@ usage: nisar-bp [devices]
        nisar-bp bench [options]
 
 common options:
-  --trajectory line|orbit     platform path (default: line)
+  --trajectory line|orbit|earth-fixed
+                              platform path (default: line); orbit ignores the
+                              rotation of the Earth, earth-fixed is an orbit of
+                              98.4 deg inclination at 45 deg north, in the frame
+                              of the rotating Earth
+  --timing stop-and-go|exact|uncorrected
+                              the platform stands still while a pulse travels
+                              (default), or moves, in the echoes and in the
+                              back-projection, or only in the echoes, to show
+                              the error
+  --beamwidth <deg>           for each pixel, use only the pulses that have it
+                              within an azimuth beam of this full width, 0.05 to
+                              5 (default: use all pulses)
+  --squint <deg>              direction of that beam off broadside, -5 to 5,
+                              positive ahead (default: 0); needs --beamwidth
+  --azimuth-window rect|hamming|hann
+                              weighting over that beam (default: rect); needs
+                              --beamwidth
   --bandwidth <MHz>           range bandwidth (default: 20)
   --window rect|hamming|hann  range spectrum weighting (default: rect); with
                               --input raw it is applied by range compression,
                               and the default is none: the plain matched filter
-  --pulses <n>                pulses (default: full aperture, at least 100;
+  --pulses <n>                pulses, 100 to 100000 (default: full aperture of
+                              the antenna, or what --beamwidth and --squint need;
                               bench: 1024)
   --taps <n>                  interpolation kernel length, 4 to 64, even
                               (default: 32; fewer are faster but less accurate)
@@ -89,12 +108,37 @@ fn run() -> Result<(), Box<dyn Error>> {
 /// Least time-bandwidth product of a simulated chirp.
 const MIN_TIME_BANDWIDTH: f64 = 20.0;
 
+/// Platform paths.
+#[derive(Clone, Copy, PartialEq)]
+enum Path {
+    Line,
+    Orbit,
+    EarthFixed,
+}
+
+impl Path {
+    fn scene(self, params: &RadarParams, pulses: Option<usize>) -> Scene {
+        match self {
+            Self::Line => Scene::straight_line(params, pulses),
+            Self::Orbit => Scene::circular_orbit(params, pulses),
+            Self::EarthFixed => Scene::earth_fixed_orbit(params, 98.4, 45.0, pulses),
+        }
+    }
+}
+
 struct Options {
-    orbit: bool,
+    path: Path,
+    /// Of the simulated echoes.
+    timing: Timing,
+    processing: BackprojectionConfig,
+    /// Middle and full width of the processed beam, rad.
+    squint: f64,
+    beamwidth: Option<f64>,
     bandwidth: f64,
     /// `None` is no weighting, for range compression only.
     window: Option<RangeWindow>,
     window_name: &'static str,
+    azimuth_window_name: &'static str,
     /// Simulate raw echoes and range compress them.
     raw: bool,
     chirp_duration: f64,
@@ -108,12 +152,49 @@ struct Options {
     spacing: f64,
 }
 
+impl Options {
+    /// The geometry, long enough for the beam unless the pulses are given.
+    fn scene(&self, params: &RadarParams) -> Scene {
+        let pulses = self.pulses.or_else(|| {
+            // Where the beam starts and ends, from broadside, in antenna beams.
+            let reach = self.squint.abs() + 0.5 * self.beamwidth?;
+            let beams = 2.0 * reach * params.antenna_length / params.wavelength();
+            let aperture = self.path.scene(params, None).trajectory.len();
+            // Some to spare, as the pulses per angle are not constant.
+            Some((1.02 * beams * aperture as f64).ceil() as usize)
+        });
+        self.path.scene(params, pulses)
+    }
+
+    fn describe_processing(&self) -> String {
+        let timing = match (self.timing, self.processing.timing) {
+            (Timing::StopAndGo, _) => "stop-and-go",
+            (Timing::LightTime, Timing::LightTime) => "exact timing",
+            (Timing::LightTime, Timing::StopAndGo) => "exact timing, not corrected",
+        };
+        match self.beamwidth {
+            None => format!("{timing}, all pulses"),
+            Some(width) => format!(
+                "{timing}, processed beam of {:.3} deg at squint {:.3} deg, {} window",
+                width.to_degrees(),
+                self.squint.to_degrees(),
+                self.azimuth_window_name
+            ),
+        }
+    }
+}
+
 fn parse(mut args: &[&str], bench: bool) -> Result<Options, String> {
     let mut options = Options {
-        orbit: false,
+        path: Path::Line,
+        timing: Timing::StopAndGo,
+        processing: BackprojectionConfig::default(),
+        squint: 0.0,
+        beamwidth: None,
         bandwidth: 20e6,
         window: Some(RangeWindow::Rectangular),
         window_name: "rect",
+        azimuth_window_name: "rect",
         raw: false,
         chirp_duration: DEFAULT_PULSE_DURATION,
         chirp_direction: ChirpDirection::Up,
@@ -127,6 +208,8 @@ fn parse(mut args: &[&str], bench: bool) -> Result<Options, String> {
     };
     let mut vulkan_option = None;
     let mut raw_option = None;
+    let mut beam_option = None;
+    let mut azimuth_window = RangeWindow::Rectangular;
     let mut window_given = false;
     while let [name, rest @ ..] = args {
         if *name == "--equalise" && !bench {
@@ -141,11 +224,40 @@ fn parse(mut args: &[&str], bench: bool) -> Result<Options, String> {
         let invalid = || format!("invalid value for {name}: {value}");
         match *name {
             "--trajectory" => {
-                options.orbit = match *value {
-                    "line" => false,
-                    "orbit" => true,
+                options.path = match *value {
+                    "line" => Path::Line,
+                    "orbit" => Path::Orbit,
+                    "earth-fixed" => Path::EarthFixed,
                     _ => return Err(invalid()),
                 }
+            }
+            "--timing" => {
+                (options.timing, options.processing.timing) = match *value {
+                    "stop-and-go" => (Timing::StopAndGo, Timing::StopAndGo),
+                    "exact" => (Timing::LightTime, Timing::LightTime),
+                    "uncorrected" => (Timing::LightTime, Timing::StopAndGo),
+                    _ => return Err(invalid()),
+                }
+            }
+            "--beamwidth" => {
+                let degrees: f64 = value.parse().map_err(|_| invalid())?;
+                if !(0.05..=5.0).contains(&degrees) {
+                    return Err(format!("{}: expected 0.05 to 5 degrees", invalid()));
+                }
+                options.beamwidth = Some(degrees.to_radians());
+            }
+            "--squint" => {
+                beam_option = Some(*name);
+                let degrees: f64 = value.parse().map_err(|_| invalid())?;
+                if !(-5.0..=5.0).contains(&degrees) {
+                    return Err(format!("{}: expected -5 to 5 degrees", invalid()));
+                }
+                options.squint = degrees.to_radians();
+            }
+            "--azimuth-window" => {
+                beam_option = Some(*name);
+                (options.azimuth_window_name, azimuth_window) =
+                    named_window(value).ok_or_else(invalid)?;
             }
             "--bandwidth" => {
                 let mhz: f64 = value.parse().map_err(|_| invalid())?;
@@ -159,10 +271,10 @@ fn parse(mut args: &[&str], bench: bool) -> Result<Options, String> {
                 window_given = true;
                 (options.window_name, options.window) = match *value {
                     "none" if !bench => ("none", None),
-                    "rect" => ("rect", Some(RangeWindow::Rectangular)),
-                    "hamming" => ("hamming", Some(RangeWindow::RaisedCosine { alpha: 0.54 })),
-                    "hann" => ("hann", Some(RangeWindow::RaisedCosine { alpha: 0.5 })),
-                    _ => return Err(invalid()),
+                    _ => {
+                        let (name, window) = named_window(value).ok_or_else(invalid)?;
+                        (name, Some(window))
+                    }
                 }
             }
             "--input" if !bench => {
@@ -244,6 +356,13 @@ fn parse(mut args: &[&str], bench: bool) -> Result<Options, String> {
     if let (Some(name), false) = (vulkan_option, options.vulkan) {
         return Err(format!("{name} needs --backend vulkan"));
     }
+    if let (Some(name), None) = (beam_option, options.beamwidth) {
+        return Err(format!("{name} needs --beamwidth"));
+    }
+    options.processing.beam = options
+        .beamwidth
+        .map(|width| Beam::from_angles(options.squint, width).with_window(azimuth_window));
+    options.processing.normalisation = Normalisation::Weights;
     if let (Some(name), false) = (raw_option, options.raw) {
         return Err(format!("{name} needs --input raw"));
     }
@@ -265,6 +384,15 @@ fn parse(mut args: &[&str], bench: bool) -> Result<Options, String> {
         }
     }
     Ok(options)
+}
+
+fn named_window(name: &str) -> Option<(&'static str, RangeWindow)> {
+    Some(match name {
+        "rect" => ("rect", RangeWindow::Rectangular),
+        "hamming" => ("hamming", RangeWindow::RaisedCosine { alpha: 0.54 }),
+        "hann" => ("hann", RangeWindow::RaisedCosine { alpha: 0.5 }),
+        _ => return None,
+    })
 }
 
 /// Creates the back-projector if one is wanted, and says which.
@@ -300,21 +428,35 @@ fn run_simulation(args: &[&str]) -> Result<(), Box<dyn Error>> {
         range_bandwidth: options.bandwidth,
         ..RadarParams::default()
     };
-    let scene = if options.orbit {
-        Scene::circular_orbit(&params, options.pulses)
-    } else {
-        Scene::straight_line(&params, options.pulses)
-    };
+    let scene = options.scene(&params);
     // Without weighting the response is close to that of a rectangular window.
     let window = options.window.unwrap_or_default();
-    let cells = ResolutionCells::new(
-        &scene.trajectory,
-        &scene.ground,
-        (0.0, 0.0),
-        params.wavelength(),
-        params.range_bandwidth,
+    let target_position = scene.ground.point(0.0, 0.0);
+    let (trajectory, ground, centre) = (&scene.trajectory, &scene.ground, (0.0, 0.0));
+    let (wavelength, bandwidth) = (params.wavelength(), params.range_bandwidth);
+    let (cells, used_pulses) = match &options.processing.beam {
+        None => (
+            ResolutionCells::new(trajectory, ground, centre, wavelength, bandwidth),
+            trajectory.len(),
+        ),
+        Some(beam) => {
+            let weights = beam.weights(trajectory, target_position);
+            let used = weights.iter().filter(|&&w| w > 0.0).count();
+            if used < 2 {
+                return Err("the beam does not see the target in any of the pulses".into());
+            }
+            (
+                ResolutionCells::for_beam(trajectory, ground, centre, wavelength, bandwidth, beam),
+                used,
+            )
+        }
+    };
+    let azimuth = IdealResponse::of(
+        options
+            .processing
+            .beam
+            .map_or(RangeWindow::Rectangular, |beam| beam.window),
     );
-    let azimuth = IdealResponse::of(RangeWindow::Rectangular);
     let range = IdealResponse::of(window);
     let along = CutSpec::for_first_null(azimuth.first_null * cells.along);
     let cross = CutSpec::for_first_null(range.first_null * cells.cross);
@@ -332,7 +474,7 @@ fn run_simulation(args: &[&str]) -> Result<(), Box<dyn Error>> {
         params.range_spacing(),
         interpolator.taps() + 16,
     );
-    let target = PointTarget::unit(scene.ground.point(0.0, 0.0));
+    let target = PointTarget::unit(target_position);
     let data = if options.raw {
         simulate_and_compress(&options, &params, &scene, target, axis)
     } else {
@@ -340,28 +482,39 @@ fn run_simulation(args: &[&str]) -> Result<(), Box<dyn Error>> {
             window,
             ..SimConfig::new(&params)
         };
-        simulate(&scene.trajectory, &[target], axis, &config)
+        simulate_with(trajectory, &[target], axis, &config, options.timing)
     };
-    let cpu = |pixels: &[Vec3]| bp_cpu::backproject(&data, positions, pixels, interpolator);
-    let measured = measure_point_target_with(
-        |pixels| -> Result<_, Box<dyn Error>> {
-            Ok(match &vulkan {
-                Some(vulkan) => vulkan.backproject(&data, positions, pixels, interpolator)?,
-                None => cpu(pixels),
-            })
-        },
-        &scene.ground,
-        (0.0, 0.0),
-        along,
-        cross,
-    )?;
+    let processing = &options.processing;
+    let cpu = |pixels: &[Vec3]| {
+        bp_cpu::backproject_with(&data, trajectory, pixels, interpolator, processing)
+    };
+    let gpu = |vulkan: &VulkanBackprojector, pixels: &[Vec3]| {
+        vulkan
+            .backproject_with(&data, trajectory, pixels, interpolator, processing)
+            .map(|(image, _)| image)
+    };
+    let focus = |pixels: &[Vec3]| -> Result<_, Box<dyn Error>> {
+        Ok(match &vulkan {
+            Some(vulkan) => gpu(vulkan, pixels)?,
+            None => cpu(pixels),
+        })
+    };
+    // Without the correction for exact timing the target appears further back by
+    // half the distance flown during the round trip, as seen from the ground.
+    let shift = if options.timing == processing.timing {
+        0.0
+    } else {
+        -21.5
+    };
+    let measured = measure_point_target_with(focus, &scene.ground, (shift, 0.0), along, cross)?;
+    let at_target = focus(&[target_position])?[0];
 
     println!(
         "{}, {} MHz, {}, {} pulses, incidence {:.2} deg",
-        if options.orbit {
-            "circular orbit"
-        } else {
-            "straight line"
+        match options.path {
+            Path::Line => "straight line",
+            Path::Orbit => "circular orbit",
+            Path::EarthFixed => "orbit in the Earth-fixed frame",
         },
         options.bandwidth / 1e6,
         match options.window {
@@ -370,6 +523,10 @@ fn run_simulation(args: &[&str]) -> Result<(), Box<dyn Error>> {
         },
         data.n_pulses(),
         cells.sin_incidence.asin().to_degrees(),
+    );
+    println!(
+        "{}, {used_pulses} pulses used for the target",
+        options.describe_processing()
     );
     // The time-bandwidth product of the chirp.
     let bt = options.bandwidth * options.chirp_duration;
@@ -388,13 +545,12 @@ fn run_simulation(args: &[&str]) -> Result<(), Box<dyn Error>> {
             },
         );
     }
-    let full_aperture = if options.orbit {
-        Scene::circular_orbit(&params, None)
-    } else {
-        Scene::straight_line(&params, None)
-    };
-    if data.n_pulses() > full_aperture.trajectory.len() {
-        println!("note: longer than the full aperture; the theory below may not hold");
+    let full_aperture = options.path.scene(&params, None).trajectory.len();
+    if used_pulses > full_aperture + 10 || options.squint.abs() > 0.5f64.to_radians() {
+        println!(
+            "note: longer than the full aperture, or squinted; range migration lowers the \
+             sidelobes below the theory"
+        );
     }
     println!(
         "resolution cells: along {:.3} m, cross {:.3} m (ground range)\n",
@@ -402,6 +558,11 @@ fn run_simulation(args: &[&str]) -> Result<(), Box<dyn Error>> {
     );
     println!("measured (target at 0, 0)");
     println!("{measured}");
+    println!(
+        "normalised image at the target: magnitude {:.4}, phase {:+.4} rad\n",
+        at_target.norm(),
+        at_target.arg()
+    );
     println!("theory");
     if options.raw {
         if options.equalise {
@@ -455,7 +616,7 @@ fn run_simulation(args: &[&str]) -> Result<(), Box<dyn Error>> {
             ),
         ];
         for (name, pixels) in cuts {
-            let image = vulkan.backproject(&data, positions, &pixels, interpolator)?;
+            let image = gpu(vulkan, &pixels)?;
             let difference = ImageDifference::new(&image, &cpu(&pixels));
             println!("{name:<6} {difference}");
         }
@@ -484,7 +645,13 @@ fn simulate_and_compress(
         chirp,
         pattern: AzimuthPattern::Isotropic,
     };
-    let raw = simulate_raw(&scene.trajectory, &[target], receive, &config);
+    let raw = simulate_raw_with(
+        &scene.trajectory,
+        &[target],
+        receive,
+        &config,
+        options.timing,
+    );
     let window = options.window.map(|shape| SpectralWindow {
         shape,
         bandwidth: params.range_bandwidth,
@@ -508,11 +675,7 @@ fn run_benchmark(args: &[&str]) -> Result<(), Box<dyn Error>> {
         range_bandwidth: options.bandwidth,
         ..RadarParams::default()
     };
-    let scene = if options.orbit {
-        Scene::circular_orbit(&params, options.pulses)
-    } else {
-        Scene::straight_line(&params, options.pulses)
-    };
+    let scene = options.scene(&params);
     let positions = scene.trajectory.positions();
     let n = options.grid;
     let grid = GroundGrid {
@@ -541,7 +704,8 @@ fn run_benchmark(args: &[&str]) -> Result<(), Box<dyn Error>> {
         ..SimConfig::new(&params)
     };
     let target = PointTarget::unit(scene.ground.point(0.0, 0.0));
-    let data = simulate(&scene.trajectory, &[target], axis, &config);
+    let trajectory = &scene.trajectory;
+    let data = simulate_with(trajectory, &[target], axis, &config, options.timing);
     let pixels = grid.pixels();
     println!(
         "{n} x {n} pixels at {} m, {} pulses of {} samples",
@@ -549,26 +713,27 @@ fn run_benchmark(args: &[&str]) -> Result<(), Box<dyn Error>> {
         data.n_pulses(),
         axis.len
     );
+    println!("{}", options.describe_processing());
     print_kernel(&options, &params);
 
-    let throughput = |pixels: usize, seconds: f64| {
-        let work = pixels as f64 * data.n_pulses() as f64;
-        format!("{:.3e} pixel pulses/s", work / seconds)
-    };
+    let processing = &options.processing;
+    let throughput = |work: f64, seconds: f64| format!("{:.3e} pixel pulses/s", work / seconds);
     let gpu_image = match &vulkan {
         None => None,
         Some(vulkan) => {
             // The first run compiles the shader and finds the dispatch size.
-            vulkan.backproject(&data, positions, &pixels, interpolator)?;
+            let run =
+                || vulkan.backproject_with(&data, trajectory, &pixels, interpolator, processing);
+            run()?;
             let start = Instant::now();
-            let (image, stats) =
-                vulkan.backproject_with_stats(&data, positions, &pixels, interpolator)?;
+            let (image, stats) = run()?;
             let elapsed = start.elapsed().as_secs_f64();
+            let work = stats.pixel_pulses as f64;
             println!(
                 "Vulkan: {}, {elapsed:.3} s ({:.3} s in dispatches: {})",
-                throughput(pixels.len(), elapsed),
+                throughput(work, elapsed),
                 stats.dispatch_time.as_secs_f64(),
-                throughput(pixels.len(), stats.dispatch_time.as_secs_f64()),
+                throughput(work, stats.dispatch_time.as_secs_f64()),
             );
             println!(
                 "        {} tiles, {} pixel chunks x {} pulse batches, {} dispatches of up to {:.0} ms",
@@ -578,6 +743,12 @@ fn run_benchmark(args: &[&str]) -> Result<(), Box<dyn Error>> {
                 stats.dispatches,
                 1e3 * stats.longest_dispatch.as_secs_f64(),
             );
+            if processing.beam.is_some() {
+                println!(
+                    "        {:.1} % of all pixels times pulses",
+                    100.0 * work / (pixels.len() as f64 * data.n_pulses() as f64)
+                );
+            }
             if elapsed < 1.0 {
                 println!("        this was short; use a larger --grid or more --pulses");
             }
@@ -590,11 +761,22 @@ fn run_benchmark(args: &[&str]) -> Result<(), Box<dyn Error>> {
     let first = (n / 2).saturating_sub(rows / 2).min(n - rows) * n;
     let part = first..first + rows * n;
     let start = Instant::now();
-    let reference = bp_cpu::backproject(&data, positions, &pixels[part.clone()], interpolator);
+    let reference = bp_cpu::backproject_with(
+        &data,
+        trajectory,
+        &pixels[part.clone()],
+        interpolator,
+        processing,
+    );
     let elapsed = start.elapsed().as_secs_f64();
+    // Pulses used, about the same for all these pixels.
+    let used = processing.beam.map_or(data.n_pulses(), |beam| {
+        let weights = beam.weights(trajectory, scene.ground.point(0.0, 0.0));
+        weights.iter().filter(|&&w| w > 0.0).count()
+    });
     println!(
         "CPU:    {}, {elapsed:.3} s for {rows} of {n} rows, f64, {} threads",
-        throughput(reference.len(), elapsed),
+        throughput((reference.len() * used) as f64, elapsed),
         rayon::current_num_threads(),
     );
     if let Some(image) = gpu_image {

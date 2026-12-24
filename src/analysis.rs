@@ -24,6 +24,7 @@ use std::{error::Error, fmt};
 use num_complex::Complex64;
 
 use crate::{
+    aperture::Beam,
     bp_cpu::backproject,
     data::RangeCompressedData,
     geometry::{SPEED_OF_LIGHT, Trajectory, Vec3},
@@ -257,8 +258,44 @@ impl ResolutionCells {
         wavelength: f64,
         bandwidth: f64,
     ) -> Self {
-        let n = trajectory.len();
-        assert!(n >= 2, "an aperture needs at least two pulses");
+        let weights = vec![1.0; trajectory.len()];
+        Self::weighted(trajectory, patch, target, wavelength, bandwidth, &weights)
+    }
+
+    /// Cells for the pulses that `beam` selects for the target, from wherever these
+    /// are on the trajectory. The window of the beam does not matter here: it
+    /// changes the response but not the cell.
+    ///
+    /// # Panics
+    /// As [`Beam::weights`], and if no pulse is selected.
+    pub fn for_beam(
+        trajectory: &Trajectory,
+        patch: &GroundPatch,
+        target: (f64, f64),
+        wavelength: f64,
+        bandwidth: f64,
+        beam: &Beam,
+    ) -> Self {
+        let x = patch.point(target.0, target.1);
+        let shares = beam
+            .with_window(RangeWindow::Rectangular)
+            .weights(trajectory, x);
+        Self::weighted(trajectory, patch, target, wavelength, bandwidth, &shares)
+    }
+
+    /// `shares` says how much of the interval around each pulse is in the aperture.
+    fn weighted(
+        trajectory: &Trajectory,
+        patch: &GroundPatch,
+        target: (f64, f64),
+        wavelength: f64,
+        bandwidth: f64,
+        shares: &[f64],
+    ) -> Self {
+        assert!(
+            trajectory.len() >= 2,
+            "an aperture needs at least two pulses"
+        );
         // Derivative of the range by central difference over ±1 m.
         let (a, c) = target;
         let gradient = |position: Vec3, da: f64, dc: f64| {
@@ -266,16 +303,24 @@ impl ResolutionCells {
                 - position.distance(patch.point(a - da, c - dc)))
         };
         let positions = trajectory.positions();
-        // Each pulse stands for one pulse interval, hence N / (N - 1).
-        let delta_k = (gradient(positions[n - 1], 1.0, 0.0) - gradient(positions[0], 1.0, 0.0))
+        let used = |n: &usize| shares[*n] > 0.0;
+        let first = (0..positions.len()).find(used).expect("no pulse is used");
+        let last = (0..positions.len()).rfind(used).expect("no pulse is used");
+        assert!(last > first, "an aperture needs at least two pulses");
+        let total: f64 = shares[first..=last].iter().sum();
+        // Each pulse stands for one pulse interval, or its share of that, hence
+        // N / (N - 1) for N whole ones.
+        let delta_k = (gradient(positions[last], 1.0, 0.0) - gradient(positions[first], 1.0, 0.0))
             .abs()
-            * n as f64
-            / (n - 1) as f64;
+            * total
+            / (last - first) as f64;
         let sin_incidence = positions
             .iter()
-            .map(|&p| gradient(p, 0.0, 1.0))
+            .zip(shares)
+            .filter(|(_, share)| **share > 0.0)
+            .map(|(&p, share)| share * gradient(p, 0.0, 1.0))
             .sum::<f64>()
-            / n as f64;
+            / total;
         Self {
             along: wavelength / (2.0 * delta_k),
             cross: SPEED_OF_LIGHT / (2.0 * bandwidth) / sin_incidence,

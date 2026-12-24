@@ -27,6 +27,7 @@ use nisar_bp::{
     sim::{AzimuthPattern, PointTarget, RangeWindow, SimConfig, simulate},
 };
 use num_complex::{Complex32, Complex64};
+use rustfft::FftPlanner;
 
 /// As in `impulse_response.rs`.
 const TARGET: (f64, f64) = (7.3, -11.9);
@@ -165,81 +166,191 @@ impl BandModel {
 // ---------------------------------------------------------------------------
 // One target, one pulse.
 
-/// Position, phase, amplitude and shape of the plain matched-filter response,
-/// for ten sub-sample positions of the target, with the receive window not
-/// aligned with them.
+/// Largest errors over ten sub-sample positions of the target in a receive window
+/// that stays the same: position (m), phase (rad), amplitude, width (relative) and
+/// PSLR (dB). With `band_limited` the echo passes an ideal filter of the width of
+/// the sampling rate before it is sampled.
+fn single_pulse_errors(
+    params: &RadarParams,
+    chirp: Chirp,
+    window: Option<RangeWindow>,
+    band_limited: bool,
+) -> [f64; 5] {
+    let fs = sample_rate(params);
+    let replica = chirp.replica(fs);
+    let cell = params.range_resolution();
+    let trajectory = Trajectory::new(vec![0.0], vec![Vec3::ZERO]);
+    let interpolator = SincInterpolator::default();
+    let receive = ReceiveWindow {
+        start: 2.0 * (900e3 - 40.0 * cell) / SPEED_OF_LIGHT - 0.5 * chirp.duration - 0.37 / fs,
+        sample_rate: fs,
+        len: replica.samples.len() + 100,
+    };
+    let mut worst = [0.0f64; 5];
+    let mut positions = Vec::new();
+    for k in 0..10 {
+        let range = 900e3 + (0.0137 + 0.1 * f64::from(k)) * params.range_spacing();
+        let target = PointTarget::unit(Vec3::new(0.0, 0.0, -range));
+        let config = raw_config(params, chirp);
+        let raw = if band_limited {
+            const FINER: usize = 16;
+            // Twice as long, for the filter not to wrap around into the echo.
+            let len = 2 * receive.len;
+            let fine = ReceiveWindow {
+                sample_rate: fs * FINER as f64,
+                len: len * FINER,
+                ..receive
+            };
+            let fine = simulate_raw(&trajectory, &[target], fine, &config);
+            decimate(fine.pulse(0), receive, FINER, params.wavelength())
+        } else {
+            simulate_raw(&trajectory, &[target], receive, &config)
+        };
+        let out = compress(&raw, &replica, spectral(params, window)).data;
+        let axis = *out.range_axis();
+        let at = |r: f64| {
+            interpolator
+                .interpolate(out.pulse(0), axis.index(r))
+                .unwrap()
+        };
+
+        let value = at(range);
+        let phase = (value * Complex64::cis(4.0 * PI * range / params.wavelength())).arg();
+        let step = cell / 200.0;
+        let magnitude: Vec<f64> = (-2400..=2400)
+            .map(|i| at(range + f64::from(i) * step).norm())
+            .collect();
+        let m = measure_profile(&magnitude, step).unwrap();
+        let errors = [
+            m.peak - 2400.0 * step,
+            phase,
+            value.norm() - 1.0,
+            m.width / (0.885_893 * cell) - 1.0,
+            m.pslr_db + 13.261,
+        ];
+        positions.push(format!("{:+.2}", 1e3 * errors[0]));
+        for (w, e) in worst.iter_mut().zip(errors) {
+            *w = w.max(e.abs());
+        }
+    }
+    println!(
+        "{} MHz {:?}, {window:?}, band-limited {band_limited}: position {:.1e} m, phase \
+         {:.1e} rad, amplitude {:.1e}, width {:+.3} %, PSLR {:.3} dB (largest errors)\n  \
+         position errors, mm: {}",
+        params.range_bandwidth / 1e6,
+        chirp.direction,
+        worst[0],
+        worst[1],
+        worst[2],
+        100.0 * worst[3],
+        worst[4],
+        positions.join(" "),
+    );
+    worst
+}
+
+/// Low-pass filters `fine` to `window.sample_rate` and keeps every `factor`-th
+/// sample.
+fn decimate(fine: &[Complex32], window: ReceiveWindow, factor: usize, wavelength: f64) -> RawData {
+    let mut planner = FftPlanner::<f64>::new();
+    let mut spectrum: Vec<Complex64> = fine
+        .iter()
+        .map(|v| Complex64::new(v.re.into(), v.im.into()))
+        .collect();
+    planner.plan_fft_forward(fine.len()).process(&mut spectrum);
+    let len = fine.len() / factor;
+    spectrum.drain(len / 2..fine.len() - (len - len / 2));
+    planner.plan_fft_inverse(len).process(&mut spectrum);
+    let samples = spectrum[..window.len]
+        .iter()
+        .map(|v| v / fine.len() as f64)
+        .map(|v| Complex32::new(v.re as f32, v.im as f32))
+        .collect();
+    RawData::new(samples, window, wavelength)
+}
+
+/// Bound on the position error due to the sampling of the ends of the pulse, m, for
+/// a filter that passes frequencies up to `cutoff`.
+///
+/// The chirp starts and ends abruptly. Its samples stand for the integral over the
+/// pulse, except at the ends: if the first sample lies `a` intervals after the start
+/// of an echo, `0 <= a < 1`, the last lies `1 - a` before its end (`T fs` is whole
+/// here), and there are `1/2 - a` samples too many at the start and too few at the
+/// end. After compression these two impulses are the filtered pulse itself, near
+/// its start and its end. With `h` the slope of the filtered pulse at its start, and
+/// `M = T fs`, they add up to a slope of the response of at most `(1 - 2a) |h| / M`.
+/// The magnitude of a sinc falls off as `1 - (π B δ)² / 6`, so its peak moves by
+/// `δ = 3 |h| / (M (π B)²)`, or `c δ / 2` in range.
+fn pulse_end_shift(params: &RadarParams, chirp: &Chirp, cutoff: f64) -> f64 {
+    let samples = chirp.duration * sample_rate(params);
+    // Convolution of the pulse with the derivative of the ideal low-pass filter.
+    let n = 32 * samples.round() as usize;
+    let step = chirp.duration / n as f64;
+    let slope: Complex64 = (1..=n)
+        .map(|k| {
+            let x = k as f64 * step;
+            let phase = 2.0 * PI * cutoff * x;
+            let filter = 2.0 * cutoff * (phase.sin() / (phase * x) - phase.cos() / x);
+            let weight = if k == n { 0.5 } else { 1.0 };
+            chirp.value((x - 0.5 * chirp.duration).min(0.5 * chirp.duration))
+                * (weight * filter * step)
+        })
+        .sum();
+    let curvature = (PI * chirp.bandwidth).powi(2) / 3.0;
+    0.5 * SPEED_OF_LIGHT * slope.norm() / samples / curvature
+}
+
+/// Position, phase, amplitude and shape of the plain matched-filter response, for
+/// ten sub-sample positions of the target.
 #[test]
 fn single_pulse_peak_and_shape() {
     for bandwidth in [20e6, 40e6, 80e6] {
         for direction in [ChirpDirection::Up, ChirpDirection::Down] {
             let params = params(bandwidth);
-            let fs = sample_rate(&params);
             let chirp = Chirp {
                 direction,
                 ..Chirp::new(bandwidth)
             };
-            let replica = chirp.replica(fs);
-            let cell = params.range_resolution();
-            let trajectory = Trajectory::new(vec![0.0], vec![Vec3::ZERO]);
-            let interpolator = SincInterpolator::default();
-            // Largest errors: position (m), phase (rad), amplitude, width
-            // (relative), PSLR (dB).
-            let mut worst = [0.0f64; 5];
-            for k in 0..10 {
-                let range = 900e3 + (0.0137 + 0.1 * f64::from(k)) * params.range_spacing();
-                let target = PointTarget::unit(Vec3::new(0.0, 0.0, -range));
-                let receive = ReceiveWindow {
-                    start: 2.0 * (range - 40.0 * cell) / SPEED_OF_LIGHT
-                        - 0.5 * chirp.duration
-                        - 0.37 / fs,
-                    sample_rate: fs,
-                    len: replica.samples.len() + 100,
-                };
-                let raw =
-                    simulate_raw(&trajectory, &[target], receive, &raw_config(&params, chirp));
-                let out = compress(&raw, &replica, None).data;
-                let axis = *out.range_axis();
-                let at = |r: f64| {
-                    interpolator
-                        .interpolate(out.pulse(0), axis.index(r))
-                        .unwrap()
-                };
-
-                let value = at(range);
-                let phase = (value * Complex64::cis(4.0 * PI * range / params.wavelength())).arg();
-                let step = cell / 200.0;
-                let magnitude: Vec<f64> = (-2400..=2400)
-                    .map(|i| at(range + f64::from(i) * step).norm())
-                    .collect();
-                let m = measure_profile(&magnitude, step).unwrap();
-                let errors = [
-                    m.peak - 2400.0 * step,
-                    phase,
-                    value.norm() - 1.0,
-                    m.width / (0.885_893 * cell) - 1.0,
-                    m.pslr_db + 13.261,
-                ];
-                for (w, e) in worst.iter_mut().zip(errors) {
-                    *w = w.max(e.abs());
-                }
-            }
-            println!(
-                "{} MHz {direction:?}: position {:.1e} m, phase {:.1e} rad, amplitude {:.1e}, \
-                 width {:+.3} %, PSLR {:.3} dB (largest errors)",
-                bandwidth / 1e6,
-                worst[0],
-                worst[1],
-                worst[2],
-                100.0 * worst[3],
-                worst[4]
-            );
+            let worst = single_pulse_errors(&params, chirp, None, false);
             // The echo may hold one sample more or less than the replica's 601
-            // or more, which sets the phase and amplitude errors.
+            // or more, which sets all these errors. The next test looks into that of
+            // the position, 7.4 mm at 20 MHz and in proportion to 1 / B² otherwise.
             assert!(worst[0] < 0.01, "position");
             assert!(worst[1] < 2e-3, "phase");
             assert!(worst[2] < 4e-3, "amplitude");
             assert!(worst[3] < 3e-3, "width");
             assert!(worst[4] < 0.05, "PSLR");
+        }
+    }
+}
+
+/// The position errors come from sampling a pulse that is not band-limited, and are
+/// as large as that explains. If the echo is filtered before it is sampled, only
+/// the errors of the interpolator are left. These are small with a spectral window,
+/// but not without, as the interpolator is not accurate beyond the band.
+#[test]
+fn position_errors_come_from_the_ends_of_the_pulse() {
+    for bandwidth in [20e6, 40e6, 80e6] {
+        let params = params(bandwidth);
+        let chirp = Chirp::new(bandwidth);
+        for window in [None, Some(RECT)] {
+            let cutoff = 0.5 * window.map_or(sample_rate(&params), |_| bandwidth);
+            let bound = pulse_end_shift(&params, &chirp, cutoff);
+            let sampled = single_pulse_errors(&params, chirp, window, false)[0];
+            let filtered = single_pulse_errors(&params, chirp, window, true)[0];
+            println!(
+                "{} MHz, {window:?}: position error {:.3} mm, {:.3} mm if band-limited, \
+                 bound for the difference {:.3} mm",
+                bandwidth / 1e6,
+                1e3 * sampled,
+                1e3 * filtered,
+                1e3 * bound
+            );
+            assert!(sampled < bound + filtered);
+            assert!(sampled > 0.7 * bound);
+            if window.is_some() {
+                assert!(filtered < 0.1 * sampled);
+            }
         }
     }
 }
