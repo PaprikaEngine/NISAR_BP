@@ -17,7 +17,9 @@ use hdf5::{
 };
 use nisar_bp::{
     analysis::{AxisResponse, CutSpec, IdealResponse, ResolutionCells, measure_point_target},
+    antenna::{AntennaPattern, calibration_tone},
     bp_cpu::backproject,
+    compare::View,
     data::RangeAxis,
     focus::{Backend, Balance, Centroid, Focuser, GeographicGrid, Grid, RangeFilter, Settings},
     geolocation::{ConstantHeight, time_at_sine},
@@ -29,7 +31,9 @@ use nisar_bp::{
     params::RadarParams,
     rangecomp::{Chirp, ChirpDirection, RawData, ReceiveWindow, compress},
     raw_sim::{RawSimConfig, simulate_raw_with},
-    rslc::{RadarGrid, RslcFile},
+    reflectors::{Reflector, find, in_service, parse_reflectors},
+    rfi::{Cleaning, Pulses, ToneRank},
+    rslc::{DopplerTable, RadarGrid, RslcFile},
     sim::{AzimuthPattern, PointTarget, RangeWindow},
     utc::UtcTime,
 };
@@ -953,4 +957,372 @@ fn rslc_products_are_read() {
     let full = rslc.fully_focused('A', "HV", 1..2, 0..3).unwrap().unwrap();
     assert_eq!(full, [false, true, false]);
     assert!(rslc.read('A', "HV", 4..6, 0..3).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Corrections of real data
+
+/// A frequency that is `value` everywhere, or such an angle.
+fn constant_table(value: f64) -> DopplerTable {
+    let (times, ranges) = (vec![0.0, 1e6], vec![1e5, 2e6]);
+    DopplerTable::new(times, ranges, vec![value; 4]).unwrap()
+}
+
+/// Interference is found and removed, whichever part of the image is asked for, up to
+/// its last block, which overlaps with the one before.
+#[test]
+fn cleaned_parts_are_parts_of_the_cleaned_whole() {
+    const N: usize = 150;
+    let mut product = scene(N, ChirpDirection::Up, Encoding::Single).product;
+    let window = *product.raw.window();
+    let m = window.len;
+    let gauss = |k: usize| (0..8).map(|i| noise(8 * k + i) as f32 - 0.5).sum::<f32>();
+    let echoes: Vec<Complex32> = (0..N * m)
+        .map(|k| Complex32::new(gauss(2 * k), gauss(2 * k + 1)))
+        .collect();
+    let gap = |n: usize| 200 + 2 * n..330 + 2 * n;
+    let disturbed = |n: usize| n % 9 == 4;
+    let mut samples = echoes.clone();
+    for (n, row) in samples.chunks_exact_mut(m).enumerate() {
+        for (i, v) in row.iter_mut().enumerate() {
+            if disturbed(n) {
+                *v += Complex32::from_polar(6.0, 0.71 * i as f32 + n as f32);
+            }
+            if gap(n).contains(&i) {
+                *v = Complex32::new(9.0, -9.0);
+            }
+        }
+    }
+    product.phase_correction = None;
+    let before = (0..N).map(|n| [0, gap(n).start as u32]).collect();
+    let after = (0..N).map(|n| [gap(n).end as u32, m as u32]).collect();
+    product.valid = vec![before, after];
+    product.raw = RawData::new(samples, window, product.raw.wavelength());
+    let path = write(&product, "cleaning");
+    let file = L0bFile::open(path.as_ref()).unwrap();
+    let channel = file.channel(HV).unwrap();
+
+    let rank = ToneRank {
+        pulses: 64,
+        samples: 128,
+        ..ToneRank::default()
+    };
+    let cleaning = |tone, interference| Cleaning {
+        tone,
+        interference,
+        doppler: constant_table(40.0),
+    };
+    let both = cleaning(
+        Some(channel.centre_frequency() + 0.1 * channel.sample_rate()),
+        Some(rank),
+    );
+    let (whole, report) = both.read_with_report(&channel, 0..N, 0..m).unwrap();
+    let starts: Vec<usize> = report.iter().map(|(first, _)| *first).collect();
+    assert_eq!(starts, [0, 64, N - 64]);
+    assert_eq!(whole.times, product.times);
+    for (pulses, part) in [
+        (0..N, 300..420),
+        (10..30, 0..m),
+        (60..70, 100..101),
+        (80..100, 50..m - 3),
+        (N - 1..N, 0..m),
+    ] {
+        let block = both.read(&channel, pulses.clone(), part.clone()).unwrap();
+        assert_eq!(block.pulses, pulses);
+        assert!((block.raw.window().start - window.time(part.start)).abs() < 1e-15);
+        for (row, n) in pulses.enumerate() {
+            let expected = &whole.raw.pulse(n)[part.clone()];
+            for (a, b) in block.raw.pulse(row).iter().zip(expected) {
+                assert!((a - b).norm() < 2e-5, "pulse {n}: {a} {b}");
+            }
+            let missing = |i: usize| gap(n).contains(&(i + part.start));
+            let marked = |i: usize| block.raw.invalid(row).iter().any(|r| r.contains(&i));
+            assert!((0..part.len()).all(|i| missing(i) == marked(i)));
+        }
+    }
+
+    // Without the tone, the first block is what `ToneRank` makes of it.
+    let only = cleaning(None, Some(rank))
+        .read(&channel, 0..64, 0..m)
+        .unwrap();
+    let mut direct = channel.read(0..64, 0..m).unwrap().raw;
+    let mut data: Vec<Complex32> = Vec::new();
+    for n in 0..64 {
+        let row = direct.pulse(n).iter().enumerate();
+        data.extend(row.map(|(i, v)| {
+            if gap(n).contains(&i) {
+                Complex32::ZERO
+            } else {
+                *v
+            }
+        }));
+    }
+    let valid = channel.valid_samples(0..64).unwrap();
+    let pulses = Pulses {
+        times: &channel.times()[..64],
+        valid: &valid,
+        samples: 0..m,
+        total: m,
+    };
+    rank.clean(&mut data, &pulses, |_, _| 40.0);
+    direct = only.raw;
+    assert!((0..64).all(|n| direct.pulse(n) == &data[n * m..][..m]));
+
+    // What is left of the interference, in power relative to what there was.
+    let left: f32 = (0..64)
+        .filter(|&n| disturbed(n))
+        .flat_map(|n| {
+            (0..m)
+                .filter(move |&i| !gap(n).contains(&i))
+                .map(move |i| (n, i))
+        })
+        .map(|(n, i)| (data[n * m + i] - echoes[n * m + i]).norm_sqr())
+        .sum();
+    let count = (0..64).filter(|&n| disturbed(n)).count() * (m - 130);
+    let share = left / (36.0 * count as f32);
+    println!("{:.2} % of the interference left", 100.0 * share);
+    assert!(share < 0.02);
+
+    assert!(both.read(&channel, 0..4, 0..m + 1).is_err());
+}
+
+/// All that the pattern is made of, with numbers that make the result easy to tell:
+/// each side is the sum of the beams in use, over the root of 12.
+#[test]
+fn antenna_pattern_from_files() {
+    const N: usize = 40;
+    let path = write(
+        &scene(N, ChirpDirection::Up, Encoding::Single).product,
+        "antenna",
+    );
+    let l0b = File::open_rw(&path).unwrap();
+    let all: Vec<i8> = (1..=12).collect();
+    put(&l0b.group(TX).unwrap(), "listOfTxTRMs", &[12], &all);
+    let rx = l0b.group(RX).unwrap();
+    put(&rx, "listOfRxTRMs", &[12], &all);
+    // Nominal amplitude.
+    put(
+        &rx,
+        "caltone",
+        &[N, 12],
+        &[Complex32::new(2082.0, 0.0); 12 * N],
+    );
+    put_scalar(&rx, "sampleRateDBF", 1e6);
+    put(&rx, "RD", &[N, 12], &[6000u32; 12 * N]);
+    put(&rx, "WD", &[N, 12], &[0u32; 12 * N]);
+    put(&rx, "WL", &[N, 12], &[1000u32; 12 * N]);
+    // A pulse to measure the receivers, and one for the path around the amplifiers.
+    let mut kinds = [0u8; N];
+    (kinds[7], kinds[20]) = (1, 2);
+    for receiver in ['H', 'V'] {
+        let group = format!("{BAND}/RRSD/highRateTelemetry/txH/rx{receiver}");
+        for unit in 0..3 {
+            let group = l0b.create_group(&format!("{group}/QFSP{unit}")).unwrap();
+            if unit == 0 {
+                put(&group, &format!("CP_CAL_TYPE_{receiver}0"), &[N], &kinds);
+            }
+            for channel in 4 * unit + 1..=4 * unit + 4 {
+                for tap in 1..=3 {
+                    let name =
+                        |part| format!("CHIRP_CORRELATOR_{part}{tap}_{receiver}{channel:02}");
+                    let level = if tap == 2 { 500i16 } else { 100 };
+                    put(&group, &name('I'), &[N], &[level; N]);
+                    put(&group, &name('Q'), &[N], &[0i16; N]);
+                }
+            }
+        }
+    }
+    let misc = format!("{BAND}/RRSD/lowRateTelemetry/DRT/MISC");
+    let misc = l0b.create_group(&misc).unwrap();
+    put(
+        &misc,
+        "CP_IFSW_CALTONE_PHASE_STEP_V",
+        &[3],
+        &[1u32 << 28; 3],
+    );
+    drop((misc, rx, l0b));
+
+    let antenna = TempFile::new("antpat");
+    let file = File::create(&antenna).unwrap();
+    let beam = |channel: usize, angle: f64| {
+        let off = angle - (channel as f64 - 6.5);
+        Complex64::from_polar((-0.2 * off * off).exp(), 0.3 * channel as f64)
+    };
+    let angles: Vec<f64> = (-100..=100).map(|i| f64::from(i) * 0.1).collect();
+    let radians: Vec<f64> = angles.iter().map(|a| a.to_radians()).collect();
+    for polarisation in ['H', 'V'] {
+        for channel in 1..=12 {
+            let group = format!("RX{channel:02}{polarisation}/elevation");
+            let group = file.create_group(&group).unwrap();
+            put(&group, "angle", &[201], &radians);
+            let values: Vec<Complex64> = angles.iter().map(|&a| beam(channel, a)).collect();
+            put(&group, "copol_pattern", &[201], &values);
+        }
+    }
+    drop(file);
+
+    // One channel is switched off on each side.
+    let (mute_out, mute_back) = (3, 7);
+    let instrument = TempFile::new("intcal");
+    let file = File::create(&instrument).unwrap();
+    for (polarisation, side, mute) in [('H', "tx", mute_out), ('V', "rx", mute_back)] {
+        let group = file.create_group(&format!("{polarisation}POL")).unwrap();
+        let adjust: Vec<Complex64> = (1..=12)
+            .map(|c| {
+                if c == mute {
+                    Complex64::ZERO
+                } else {
+                    Complex64::ONE
+                }
+            })
+            .collect();
+        let sub = group
+            .create_group(&format!("channelAdjustment/{side}"))
+            .unwrap();
+        put(&sub, "amplitude", &[12], &adjust);
+        let times = group.create_group("timeToAngle").unwrap();
+        put_scalar(&times, "samplingRate", 1e6);
+        let weights = group.create_group("angleToCoefficient").unwrap();
+        for set in 1..=3 {
+            put(
+                &times,
+                &format!("switchIndexSet{set}"),
+                &[3],
+                &[100u32, 200, 9000],
+            );
+            put(
+                &weights,
+                &format!("coefSet{set}"),
+                &[4, 3],
+                &[Complex32::ONE; 12],
+            );
+        }
+    }
+    drop(file);
+
+    let l0b = L0bFile::open(path.as_ref()).unwrap();
+    // An eighth of the converters' half rate above the oscillator.
+    assert_eq!(calibration_tone(&l0b, HV).unwrap(), 1200e6 + 240e6 / 16.0);
+    let elevation = 1.234f64;
+    let open = |antenna: &Path, elevation: f64| {
+        let table = constant_table(elevation.to_radians());
+        AntennaPattern::open(&l0b, HV, antenna, instrument.as_ref(), table)
+    };
+    let pattern = open(antenna.as_ref(), elevation).unwrap();
+    let sum = |mute: usize| -> Complex64 {
+        let used = (1..=12).filter(|&c| c != mute);
+        used.map(|c| beam(c, elevation)).sum()
+    };
+    let expected = sum(mute_out) * sum(mute_back) / 12.0;
+    for pulse in [0, 7, 20, N - 1] {
+        let values = pattern.two_way(pulse, 1.0, &[905e3, 950e3]).unwrap();
+        for v in values {
+            assert!((v / expected - 1.0).norm() < 1e-2, "{v} {expected}");
+        }
+    }
+    let missing = open("no such file".as_ref(), elevation);
+    assert!(missing.is_err());
+    // A file of the wrong kind.
+    assert!(open(instrument.as_ref(), elevation).is_err());
+}
+
+/// From raw echoes and a survey a year old to the position error of a reflector, with
+/// and without an error in the survey.
+#[test]
+fn surveyed_reflector_end_to_end() {
+    let scene = scene_with(
+        PULSES,
+        ChirpDirection::Up,
+        Encoding::Single,
+        Timing::LightTime,
+    );
+    let path = write(&scene.product, "reflector");
+    let file = L0bFile::open(path.as_ref()).unwrap();
+    let channel = file.channel(HV).unwrap();
+    let orbit = file.orbit(channel.epoch()).unwrap();
+    let side = file.look_side().unwrap();
+    let target = scene.ground.point(TARGET.0, TARGET.1);
+    let now = channel.epoch().plus(MIDDLE);
+    let year = 365.0 * DAY;
+
+    // Where it was a year ago, if it moves by 60 and -30 mm; and 2 m off to the north.
+    let place = WGS84.to_geodetic(target);
+    let east = Vec3::new(-place.longitude.sin(), place.longitude.cos(), 0.0);
+    let north = place.up().cross(east);
+    let before = target - east * 0.060 + north * 0.030;
+    let survey = |id: &str, x: Vec3| {
+        let g = WGS84.to_geodetic(x);
+        let (latitude, longitude) = (g.latitude.to_degrees(), g.longitude.to_degrees());
+        let velocity = (0.060 / year, -0.030 / year);
+        format!(
+            "{id},{latitude:.11},{longitude:.11},{:.5},0,14,2.4,{},7,{:e},{:e},0,Triangular\n",
+            g.height,
+            now.plus(-year),
+            velocity.0,
+            velocity.1
+        )
+    };
+    let csv = survey("GOOD", before) + &survey("OFF", before + north * 2.0);
+    let (surveys, _) = parse_reflectors(&csv).unwrap();
+    let reflectors = in_service(&surveys, now);
+    assert_eq!(reflectors.len(), 2);
+
+    const HALF: usize = 45;
+    let time = time_at_sine(&orbit, target, 0.0, MIDDLE).unwrap();
+    let state = orbit.state(time).unwrap();
+    let grid = RadarGrid {
+        first_time: time - HALF as f64 * 8e-4,
+        line_interval: 8e-4,
+        lines: 2 * HALF,
+        // So that it lies between pixels.
+        near_range: state.position.distance(target) - (HALF as f64 + 0.3) * 5.0,
+        range_spacing: 5.0,
+        samples: 2 * HALF,
+    };
+    let height = ConstantHeight(place.height);
+    let whole = (0..2 * HALF, 0..2 * HALF);
+    let pixels = Grid::Radar(grid)
+        .pixels(whole, &orbit, side, &height)
+        .unwrap();
+    let settings = Settings {
+        azimuth_resolution: 9.0,
+        range_filter: RangeFilter::Kaiser(0.0),
+        troposphere: false,
+        ..Settings::nisar(Centroid::Doppler(0.0))
+    };
+    let focuser = Focuser::new(&channel, &orbit, settings).unwrap();
+    let image = focuser.focus(&Backend::Cpu, &pixels).unwrap().image;
+    let image: Vec<Complex32> = (image.iter())
+        .map(|v| Complex32::new(v.re as f32, v.im as f32))
+        .collect();
+
+    let speed = state.velocity.norm() * target.norm() / state.position.norm();
+    let mut errors = Vec::new();
+    for reflector in &reflectors {
+        let x = reflector.position(now);
+        let (t, range) = Reflector::radar_coordinates(x, &orbit, MIDDLE).unwrap();
+        let expected = (
+            (t - grid.first_time) / grid.line_interval,
+            (range - grid.near_range) / grid.range_spacing,
+        );
+        let view = View::new(&image, grid.samples);
+        let found = find(view, expected, (4, 4), 0.0).unwrap();
+        let along = found.offset.0 * grid.line_interval * speed;
+        let across = found.offset.1 * grid.range_spacing;
+        println!(
+            "{}: {along:+.4} m along track, {across:+.4} m in range, {:.0} dB",
+            reflector.id, found.contrast_db
+        );
+        assert!(found.contrast_db > 20.0);
+        errors.push((x, along, across));
+    }
+    let (x, along, across) = errors[0];
+    assert!(x.distance(target) < 1e-4);
+    assert!(along.abs() < 0.05 && across.abs() < 0.05);
+    // The other is measured where it is, not where the survey says.
+    let (x, along, across) = errors[1];
+    let ahead = state.velocity.normalized();
+    let towards = (target - state.position).normalized();
+    assert!((along - (target - x).dot(ahead)).abs() < 0.05);
+    assert!((across - (target - x).dot(towards)).abs() < 0.05);
 }

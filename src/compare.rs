@@ -32,7 +32,9 @@ impl<'a> View<'a> {
         self.data.len() / self.columns
     }
 
-    fn at(&self, row: usize, column: usize) -> Complex64 {
+    /// # Panics
+    /// If the pixel is outside the image.
+    pub fn at(&self, row: usize, column: usize) -> Complex64 {
         let v = self.data[row * self.columns + column];
         Complex64::new(v.re.into(), v.im.into())
     }

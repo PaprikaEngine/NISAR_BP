@@ -27,12 +27,14 @@
 //! [`Block::coverage`] is the share of the processed beam during which the pixel was
 //! recorded. Below 1 the resolution along track is worse in proportion.
 
-use std::{fmt, ops::Range};
+use std::{fmt, ops::Range, sync::Arc};
 
 use num_complex::{Complex32, Complex64};
 use rayon::prelude::*;
 
 use crate::{
+    ancillary::ChannelCalibration,
+    antenna::AntennaPattern,
     aperture::{BackprojectionConfig, Beam, Normalisation},
     bp_cpu,
     bp_vulkan::VulkanBackprojector,
@@ -45,6 +47,7 @@ use crate::{
     l0b::{Channel, L0bError},
     orbit::{Geodetic, Orbit, OrbitError, WGS84},
     rangecomp::{Compressed, SpectralWindow, compress, compress_equalised},
+    rfi::Cleaning,
     rslc::{DopplerTable, RadarGrid},
     sim::RangeWindow,
     vulkan::VulkanError,
@@ -63,6 +66,10 @@ pub const NISAR_AZIMUTH_RESOLUTION: f64 = 6.0;
 /// Kaiser window parameter of the range replica of NISAR's RSLC products, from the
 /// same file.
 pub const NISAR_RANGE_KAISER: f64 = 1.6;
+
+/// Line frequency of NISAR's RSLC products, Hz: `output_prf` in their run configuration.
+/// Their radiometric calibration refers to pixels of this spacing.
+const NISAR_LINE_FREQUENCY: f64 = 1520.0;
 
 #[derive(Debug)]
 pub enum FocusError {
@@ -162,6 +169,14 @@ pub struct Settings {
     pub timing: Timing,
     pub balance: Balance,
     pub interpolator: SincInterpolator,
+    /// Removes the calibration tone and interference from the raw data.
+    pub cleaning: Option<Cleaning>,
+    /// Divides out the pattern of the antenna in elevation, amplitude and phase.
+    pub pattern: Option<Arc<AntennaPattern>>,
+    /// Scales the image like NISAR's RSLC products, so that its squared magnitude is the
+    /// radar brightness β₀, and removes the phase of the channel. Meaningful only
+    /// together with `pattern`. The range delay is *not* taken from here.
+    pub calibration: Option<ChannelCalibration>,
 }
 
 impl Settings {
@@ -177,6 +192,9 @@ impl Settings {
             timing: Timing::LightTime,
             balance: Balance::default(),
             interpolator: SincInterpolator::default(),
+            cleaning: None,
+            pattern: None,
+            calibration: None,
         }
     }
 }
@@ -258,8 +276,10 @@ pub enum Backend {
 /// Some focused pixels.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Block {
-    /// A target of amplitude `a` in the raw data has amplitude `a`. The phase of its
-    /// distance is removed.
+    /// A target of amplitude `a` in the raw data has amplitude `a`, unless
+    /// [`Settings`] ask for more, with the phase of its distance removed. (With
+    /// [`RangeFilter::Kaiser`] it is larger, by 1.15 for a parameter of 1.6: the filter
+    /// is normalised for an echo that is tapered like the replica.)
     pub image: Vec<Complex64>,
     /// See the module docs; 0 to 1.
     pub coverage: Vec<f32>,
@@ -478,6 +498,18 @@ impl<'a> Focuser<'a> {
                 .zip(pixels)
                 .for_each(|(v, &x)| *v *= Complex64::cis(per_metre * delay(x)));
         }
+        if let Some(calibration) = &self.settings.calibration {
+            let gain = self.radiometric_gain(calibration)?;
+            let speed = state.velocity.norm();
+            image.par_iter_mut().zip(pixels).for_each(|(v, &x)| {
+                // Of the beam over the ground, and time the beam takes to pass.
+                let ground_speed = speed * x.norm() / state.position.norm();
+                let range = state.position.distance(x);
+                let duration = self.beam_width() * range / ground_speed;
+                let pixel = ground_speed / NISAR_LINE_FREQUENCY * self.spacing();
+                *v *= gain * (duration / pixel.sqrt());
+            });
+        }
         Ok(Block {
             image,
             coverage,
@@ -486,6 +518,26 @@ impl<'a> Focuser<'a> {
             samples,
             doppler,
         })
+    }
+
+    /// Calibration factor, without what depends on the pixel. isce3 (`prep_rangecomp` in
+    /// `focus.py`) uses a replica of unit energy and adds up the pulses, and then
+    /// divides by the wavelength, the pulse frequency, the square roots of the
+    /// time-bandwidth product and of the area of a pixel. Here pulses are averaged, and
+    /// the filter divides by the energy of the replica, so its root is made up for.
+    fn radiometric_gain(&self, calibration: &ChannelCalibration) -> Result<Complex64> {
+        let chirp = self.channel.chirp()?;
+        let replica = chirp.replica(self.channel.sample_rate());
+        // Any other filter is taken to have the same effect on extended targets.
+        let beta = match self.settings.range_filter {
+            RangeFilter::Kaiser(beta) => beta,
+            _ => 0.0,
+        };
+        let taper = replica.with_kaiser_taper(beta).samples;
+        let energy: f64 = taper.iter().map(|v| v.norm_sqr()).sum();
+        let compression = (self.channel.bandwidth().powi(2) / chirp.rate().abs()).sqrt();
+        let gain = calibration.scale * energy.sqrt() / (self.wavelength() * compression);
+        Ok(Complex64::from_polar(gain, -calibration.phase))
     }
 
     fn spacing(&self) -> f64 {
@@ -535,7 +587,11 @@ impl<'a> Focuser<'a> {
         samples: Range<usize>,
         atmosphere: f64,
     ) -> Result<Option<(Echoes, usize)>> {
-        let block = self.channel.read(pulses, samples.clone())?;
+        let first_pulse = pulses.start;
+        let block = match &self.settings.cleaning {
+            Some(cleaning) => cleaning.read(self.channel, pulses, samples.clone())?,
+            None => self.channel.read(pulses, samples.clone())?,
+        };
         let sample_rate = self.channel.sample_rate();
         let replica = self.channel.chirp()?.replica(sample_rate);
         let spectral = |shape| SpectralWindow {
@@ -560,9 +616,26 @@ impl<'a> Focuser<'a> {
             return Ok(None);
         }
         let times: Vec<f64> = kept.iter().map(|&n| block.times[n]).collect();
-        let balanced = balance(&compressed, &kept, &times, self.settings.balance);
+        let mut balanced = balance(&compressed, &kept, &times, self.settings.balance);
+        let near = self.range_of_lag(samples.start);
+        if let Some(pattern) = &self.settings.pattern {
+            let sent = kept.iter().map(|&n| (first_pulse + n, block.times[n]));
+            let sent: Vec<(usize, f64)> = sent.collect();
+            pattern.remove(&sent, (near, self.spacing()), &mut balanced);
+        }
+        if let Some(calibration) = &self.settings.calibration {
+            // The amplitude of echoes falls with the square of the range. The other
+            // power of it is in the duration of the beam.
+            let len = compressed.data.range_axis().len;
+            balanced.par_chunks_mut(len).for_each(|row| {
+                for (i, v) in row.iter_mut().enumerate() {
+                    let range = near + i as f64 * self.spacing();
+                    *v *= (range / calibration.reference_range) as f32;
+                }
+            });
+        }
         let axis = RangeAxis {
-            start: self.range_of_lag(samples.start) - atmosphere,
+            start: near - atmosphere,
             ..*compressed.data.range_axis()
         };
         let trajectory = Trajectory::from_path(times, |t| {

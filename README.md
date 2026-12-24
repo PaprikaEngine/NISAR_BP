@@ -14,10 +14,13 @@ Back-projection processing for NISAR, written in Rust with Vulkan (ash).
 - Both correct for the motion of the platform during the round trip, select the
   pulses for each pixel by an azimuth beam (width, squint, window), and normalise,
   if asked to (`src/aperture.rs`).
-- Focuses real NISAR L0B products, on a map or radar grid. On one acquisition the
-  image agrees with the official RSLC product to 0.04 m, with a coherence of 0.98
-  over land. Antenna pattern, interference and calibration are not handled:
-  [docs/real-data.md](docs/real-data.md).
+- Focuses real NISAR L0B products, on a map or radar grid, with the public orbit,
+  attitude, antenna and calibration files ([docs/ancillary.md](docs/ancillary.md)).
+  Removes interference and the calibration tone, if asked to. On one acquisition the
+  complex image agrees with the official RSLC product to 0.02 m, 0.01 rad and 0.2 dB, with
+  a coherence of 0.98 over the sea and 0.99 over land: [docs/real-data.md](docs/real-data.md).
+- Measures the position error of surveyed corner reflectors. No product with any was
+  available yet.
 - Impulse-response analysis: peak position, -3 dB width, PSLR and ISLR along
   both ground axes. `src/analysis.rs` defines them.
 
@@ -46,6 +49,8 @@ cargo run --release --features hdf5 -- focus --input L0B.h5 --rslc RSLC.h5 \
 cargo run --release --features hdf5 -- focus --input L0B.h5 --rslc RSLC.h5 \
     --radar-grid 7000:7512,24400:24912 --output patch   # grid of the RSLC
 cargo run --release --features hdf5 -- compare --image patch --rslc RSLC.h5
+cargo run --release --features hdf5 -- reflectors --image patch --rslc RSLC.h5 \
+    --csv CORNER_REFLECTORS.csv                         # position errors
 ```
 
 Run these inside the container (`docker compose run --rm dev ...`) or natively, see

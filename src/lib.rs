@@ -13,9 +13,14 @@
 //! contributes to every pixel, and the images are not normalised.
 //! [`geometry::Timing`] and [`aperture::BackprojectionConfig`] change that.
 //!
-//! Simplifications: the antenna looks where the velocity says, there is no
-//! attitude; the range band is centred on zero frequency; range compression
-//! discards the lags at which the pulse only partly overlaps the receive window.
+//! Real data go through `focus`, with the feature
+//! `hdf5`. What they need besides is in [`ancillary`] (orbit, attitude and calibration
+//! files), `pointing` (where the beam looks), `antenna` (its elevation pattern) and
+//! [`rfi`] (interference). [`reflectors`] checks positions against surveys.
+//!
+//! Simplifications in the simulators: the antenna looks where the velocity says; the
+//! range band is centred on zero frequency. Range compression discards the lags at which
+//! the pulse only partly overlaps the receive window.
 //!
 //! # Conventions
 //!
@@ -26,6 +31,9 @@
 //! - Images are row-major, `[along-track][cross-track]`.
 
 pub mod analysis;
+pub mod ancillary;
+#[cfg(feature = "hdf5")]
+pub mod antenna;
 pub mod aperture;
 pub mod bp_cpu;
 pub mod bp_vulkan;
@@ -44,9 +52,13 @@ pub mod l0b;
 pub mod math;
 pub mod orbit;
 pub mod params;
+#[cfg(feature = "hdf5")]
+pub mod pointing;
 pub mod product;
 pub mod rangecomp;
 pub mod raw_sim;
+pub mod reflectors;
+pub mod rfi;
 #[cfg(feature = "hdf5")]
 pub mod rslc;
 pub mod scene;
