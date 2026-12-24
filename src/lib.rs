@@ -21,5 +21,7 @@ pub mod image;
 pub mod interp;
 pub mod math;
 pub mod params;
+pub mod rangecomp;
+pub mod raw_sim;
 pub mod scene;
 pub mod sim;
