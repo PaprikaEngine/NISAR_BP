@@ -91,7 +91,9 @@ demand is on the same interpolation, and there it still holds in the harbour (5.
 1.0e-3. With 32 taps it is 1.5e-3 rad and 1.1e-3, in the previous version too, which is
 slightly more than the limit in magnitude: the largest of 29000 differences.
 
-The comparison with the RSLC gives the same digits for the previous and the new output:
+The comparison with the RSLC, here without corrections for the antenna and interference, gives
+the same digits for the previous and the new output (for pixels that were recorded only
+partly see [real-data.md](real-data.md#with-the-present-defaults)):
 
 | | Coherence | Phase | Offset along, in range |
 |---|---|---|---|
@@ -164,6 +166,47 @@ that is not slower than the decompression, and it leaves out copies over PCI Exp
 In `bench` on 320 x 320 pixels these were 111 MB for 5.6e8 pixel·pulses. That is a small image;
 whether they matter on a real bus was not measured.
 
+## Corrections of real data
+
+Antenna pattern, calibration, and removal of the calibration tone and of interference
+([real-data.md](real-data.md)) are done once for each segment of 512 pulses that blocks
+share, in the thread that prepares blocks. Interference is found in blocks of the same
+512 pulses, so no pulse is read twice but some of the last ones.
+
+All corrections on, against none, one to three runs each:
+
+| | | None | All |
+|---|---|---|---|
+| Harbour, lavapipe | wall | 3.9, 4.0 s | 4.5 to 4.6 s |
+| | CPU time | 36 s | 38 s |
+| | peak memory | 405 MiB | 515 to 524 MiB |
+| Harbour, CPU | wall | 17.2 s | 17.2, 17.3 s |
+| | CPU time | 200 s | 195, 196 s |
+| | peak memory | 250 MiB | 396, 401 MiB |
+| Strip, lavapipe | wall | 53.8 s | 54.9, 56.0 s |
+| | CPU time | 530 s | 543, 544 s |
+| | peak memory | 2.4 GiB | 2.5 GiB |
+
+In the harbour, reading and cleaning take 0.50 to 0.53 s and pattern and calibration 0.05 s; in
+the strip 2.6 s (1.35 s for reading alone) and 1.3 s, almost all of it while the device works. One
+block starts with nothing to overlap with, so there the wall time grows by all of it. For
+a fast GPU this is work for the CPU that comes on top of the [ceiling](#ceiling), where it is
+not included.
+
+**The pattern costs some accuracy of `2x6`.** The samples have been prepared for the short
+kernel when they are divided by the pattern, and the radar's weights on receive change in
+steps. 64 x 512 pixels of sea (line 5000, sample 8000) against 4x8, on the CPU,
+rms above -20 dB:
+
+| | None | Interference only | Pattern and calibration only | All |
+|---|---|---|---|---|
+| 2x6 | 4.1e-5 | 4.1e-5 | 2.3e-4 | 2.3e-4 |
+| 32 | 1.8e-3 | | | 1.7e-3 |
+
+At most it is 1.9e-3 rad and 2.0e-3 with all. That is still seven times better than 32 taps, and
+far below the differences from the RSLC. That the steps are the cause was not shown, only that
+it is the pattern or the calibration.
+
 ## Large images
 
 - The output is written block by block. `NAME.progress` lists the finished blocks;
@@ -171,6 +214,10 @@ whether they matter on a real bus was not measured.
   10 of 32 blocks: the resumed image differs from an uninterrupted one with more
   memory by at most 1.1e-3 rad (rms 1.1e-4), the rounding of `f32` for another division of the
   echoes. Two runs with the same options differ by less than 3e-6 rad.
+- The same holds with all corrections on. On the CPU (256 x 4096 pixels, killed after 47 of
+  64 blocks) the resumed image is identical to the last bit. On lavapipe (the strip, 11 of
+  32) it differs by at most 2.3e-6 rad and 2.5e-6 above -20 dB, and if it is resumed with
+  `--memory 0.3` by 8.4e-4 rad and 9.6e-4 (rms 8.6e-5). Going on with other corrections is refused.
 - Memory does not grow with the image, only with `--memory` and `--block`. The limit covers
   the echoes; the program took 2.3 GiB with the default and 0.8 GiB with `--memory 0.3`.
 - An image takes 9 bytes per pixel on disk, 6 GB for the size of the RSLC. This was not

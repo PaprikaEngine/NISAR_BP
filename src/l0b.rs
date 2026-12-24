@@ -335,7 +335,7 @@ impl L0bFile {
         &self.file
     }
 
-    fn path(&self, relative: &str) -> String {
+    pub(crate) fn path(&self, relative: &str) -> String {
         format!("{}/{relative}", self.band)
     }
 
@@ -487,7 +487,7 @@ pub enum CalType {
 }
 
 impl CalType {
-    fn from_code(code: u8) -> Self {
+    pub(crate) fn from_code(code: u8) -> Self {
         match code {
             0 => Self::Hpa,
             1 => Self::Lna,

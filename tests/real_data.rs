@@ -5,14 +5,20 @@
 //! `docs/real-data.md` for their names, and for the full comparison.
 #![cfg(feature = "hdf5")]
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use nisar_bp::{
+    ancillary::{self, ExternalCalibration},
+    antenna::{AntennaPattern, calibration_tone},
     compare::{Agreement, View},
-    focus::{Backend, Centroid, Focuser, Grid, Settings},
+    focus::{Backend, Centroid, Focuser, Grid, NISAR_BORESIGHT, Settings},
     geolocation::ConstantHeight,
-    l0b::{ChannelId, L0bFile},
-    rslc::RslcFile,
+    geometry::SPEED_OF_LIGHT,
+    l0b::{Channel, ChannelId, L0bFile},
+    orbit::Orbit,
+    pointing::Geometry,
+    rfi::{Cleaning, ToneRank},
+    rslc::{RadarGrid, RslcFile},
 };
 use num_complex::{Complex32, Complex64};
 
@@ -30,47 +36,129 @@ fn product(name: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-/// A ship and the sea around it.
-#[test]
-fn a_ship_matches_the_official_image() {
-    let (Some(l0b), Some(rslc)) = (product(L0B), product(RSLC)) else {
-        return;
-    };
-    let (lines, samples) = (6005..6069, 11623..11687);
-    let file = L0bFile::open(&l0b).unwrap();
-    let rslc = RslcFile::open(&rslc).unwrap();
-    let id = ChannelId {
-        frequency: 'A',
-        tx: 'H',
-        rx: 'H',
-    };
-    let channel = file.channel(id).unwrap();
-    let epoch = channel.epoch();
-    let orbit = rslc.orbit(epoch).unwrap();
-    let settings = Settings {
-        range_delay: Some(rslc.range_delay('A', "HH").unwrap()),
-        ..Settings::nisar(Centroid::Table(rslc.doppler('A', epoch).unwrap()))
-    };
-    let window = rslc.grid('A', epoch).unwrap();
-    let window = window.window(lines.clone(), samples.clone());
-    let grid = Grid::Radar(window);
-    // About the height of the geoid; it hardly matters on a radar grid.
-    let ground = ConstantHeight(30.0);
-    let side = file.look_side().unwrap();
-    let pixels = grid.pixels((0..64, 0..64), &orbit, side, &ground).unwrap();
-    let focuser = Focuser::new(&channel, &orbit, settings).unwrap();
+/// `/data/anc`, or `anc` next to the products.
+fn ancillary_file(name: &str) -> Option<PathBuf> {
+    product(&format!("anc/{name}"))
+}
+
+const SIDE: usize = 64;
+
+/// Focuses `window` and compares it with the official image of `lines` and `samples`.
+fn agreement(
+    channel: &Channel,
+    orbit: &Orbit,
+    settings: Settings,
+    rslc: &RslcFile,
+    (line, sample): (usize, usize),
+    ground: ConstantHeight,
+) -> Agreement {
+    let whole: RadarGrid = rslc.grid('A', channel.epoch()).unwrap();
+    let (lines, samples) = (line..line + SIDE, sample..sample + SIDE);
+    let window = whole.window(lines.clone(), samples.clone());
+    let side = rslc.look_side().unwrap();
+    let pixels = Grid::Radar(window)
+        .pixels((0..SIDE, 0..SIDE), orbit, side, &ground)
+        .unwrap();
+    let focuser = Focuser::new(channel, orbit, settings).unwrap();
     let block = focuser.focus(&Backend::Cpu, &pixels).unwrap();
     assert!(block.coverage.iter().all(|&c| c == 1.0));
 
     // To the phase convention of the product.
     let per_metre = -4.0 * std::f64::consts::PI / rslc.wavelength('A').unwrap();
     let image: Vec<Complex32> = (block.image.iter().enumerate())
-        .map(|(i, v)| v * Complex64::cis(per_metre * window.range(i % 64)))
+        .map(|(i, v)| v * Complex64::cis(per_metre * window.range(i % SIDE)))
         .map(|v| Complex32::new(v.re as f32, v.im as f32))
         .collect();
     let official = rslc.read('A', "HH", lines, samples).unwrap();
-    let (ours, theirs) = (View::new(&image, 64), View::new(&official, 64));
-    let agreement = Agreement::of(ours, theirs, 0..64, 0..64);
+    let (ours, theirs) = (View::new(&image, SIDE), View::new(&official, SIDE));
+    Agreement::of(ours, theirs, 0..SIDE, 0..SIDE)
+}
+
+const HH: ChannelId = ChannelId {
+    frequency: 'A',
+    tx: 'H',
+    rx: 'H',
+};
+
+/// A ship and the sea around it, with orbit, beam and delay from the RSLC.
+#[test]
+fn a_ship_matches_the_official_image() {
+    let (Some(l0b), Some(rslc)) = (product(L0B), product(RSLC)) else {
+        return;
+    };
+    let file = L0bFile::open(&l0b).unwrap();
+    let rslc = RslcFile::open(&rslc).unwrap();
+    let channel = file.channel(HH).unwrap();
+    let epoch = channel.epoch();
+    let orbit = rslc.orbit(epoch).unwrap();
+    let settings = Settings {
+        range_delay: Some(rslc.range_delay('A', "HH").unwrap()),
+        ..Settings::nisar(Centroid::Table(rslc.doppler('A', epoch).unwrap()))
+    };
+    // About the height of the geoid; it hardly matters on a radar grid.
+    let ground = ConstantHeight(30.0);
+    let agreement = agreement(&channel, &orbit, settings, &rslc, (6005, 11623), ground);
     println!("{agreement}");
     assert!(agreement.coherence() > 0.95);
+}
+
+/// Open sea, with all corrections, and nothing from the RSLC but where its pixels are:
+/// complex values agree without any constant taken off.
+#[test]
+fn calibrated_sea_matches_the_official_image() {
+    let names = [
+        "NISAR_ANC_J_PR_MOE_20261213T132527_20261211T205942_20261213T025942.xml",
+        "NISAR_ANC_L_PR_NRP_20261214T034334_20261212T195942_20261214T004442.xml",
+        "NISAR_LSAR_EXT_CAL_20250730T000000_05.yaml",
+        "NISAR_ANTPAT_20231129T093104_01.h5",
+        "NISAR_LSAR_INT_CAL_20250730T000000_04.h5",
+    ];
+    let files: Option<Vec<PathBuf>> = names.into_iter().map(ancillary_file).collect();
+    let (Some(l0b), Some(rslc), Some(files)) = (product(L0B), product(RSLC), files) else {
+        return;
+    };
+    let file = L0bFile::open(&l0b).unwrap();
+    let channel = file.channel(HH).unwrap();
+    let epoch = channel.epoch();
+    let orbit = ancillary::read(&files[0], |t| ancillary::parse_orbit(t, epoch)).unwrap();
+    let attitude = ancillary::read(&files[1], |t| ancillary::parse_attitude(t, epoch)).unwrap();
+    let calibration = ancillary::read(&files[2], |t| {
+        ExternalCalibration::parse(t)?.channel(channel.bandwidth(), "HH")
+    });
+    let calibration = calibration.unwrap();
+    // The geoid (EGM2008) there. The delay in the troposphere depends on the height: one
+    // metre is 0.025 rad.
+    let ground = ConstantHeight(26.5);
+    let geometry = Geometry {
+        orbit: &orbit,
+        attitude: &attitude,
+        side: file.look_side().unwrap(),
+        ground: &ground,
+        wavelength: SPEED_OF_LIGHT / channel.centre_frequency(),
+    };
+    let times = channel.times();
+    let times = (times[0], times[times.len() - 1]);
+    let last = channel.slant_range(channel.n_samples() - 1);
+    let ranges = (channel.slant_range(0), last);
+    let doppler = geometry.doppler_centroid(times, ranges, NISAR_BORESIGHT);
+    let doppler = doppler.unwrap();
+    let elevation = geometry.elevation(times, ranges, &doppler).unwrap();
+    let pattern = AntennaPattern::open(&file, HH, &files[3], &files[4], elevation).unwrap();
+    let settings = Settings {
+        range_delay: Some(calibration.range_delay),
+        calibration: Some(calibration),
+        pattern: Some(Arc::new(pattern)),
+        cleaning: Some(Cleaning {
+            tone: Some(calibration_tone(&file, HH).unwrap()),
+            interference: Some(ToneRank::default()),
+            doppler: doppler.clone(),
+        }),
+        ..Settings::nisar(Centroid::Table(doppler))
+    };
+    let rslc = RslcFile::open(&rslc).unwrap();
+    let agreement = agreement(&channel, &orbit, settings, &rslc, (7600, 20000), ground);
+    println!("{agreement}");
+    assert!(agreement.coherence() > 0.97);
+    assert!(agreement.phase().abs() < 0.05);
+    assert!(agreement.power_ratio_db().abs() < 0.3);
 }

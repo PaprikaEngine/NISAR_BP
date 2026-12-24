@@ -306,12 +306,12 @@ impl Attitude {
         (samples.len() >= 2 && increasing).then_some(Self { samples })
     }
 
-    /// Unit vector of the azimuth axis (y) of the antenna, along the track or
-    /// nearly so. `None` outside the time covered.
+    /// Rotation from antenna to ECEF axes at `time`, normalised. `None` outside the
+    /// time covered.
     ///
     /// Interpolates linearly between the quaternions. With samples 3 s apart, over
     /// which the antenna turns by 0.2 degrees, that is exact to 1e-8 rad.
-    pub fn azimuth_axis(&self, time: f64) -> Option<Vec3> {
+    fn rotation(&self, time: f64) -> Option<[f64; 4]> {
         let after = self.samples.partition_point(|s| s.0 < time);
         let after = after.max(1);
         let (a, b) = (self.samples.get(after - 1)?, self.samples.get(after)?);
@@ -323,25 +323,64 @@ impl Attitude {
         let dot: f64 = a.1.iter().zip(&b.1).map(|(a, b)| a * b).sum();
         let sign = if dot < 0.0 { -1.0 } else { 1.0 };
         let q: [f64; 4] = std::array::from_fn(|i| a.1[i] * (1.0 - share) + sign * b.1[i] * share);
-        let [w, x, y, z] = q;
-        Some(
+        let norm = q.iter().map(|v| v * v).sum::<f64>().sqrt();
+        Some(q.map(|v| v / norm))
+    }
+
+    /// Unit vector of the azimuth axis (y) of the antenna, along the track or
+    /// nearly so. `None` outside the time covered.
+    pub fn azimuth_axis(&self, time: f64) -> Option<Vec3> {
+        Some(self.axes(time)?[1])
+    }
+
+    /// Unit vectors of the axes x, y and z of the antenna. `None` outside the time
+    /// covered.
+    pub fn axes(&self, time: f64) -> Option<[Vec3; 3]> {
+        let [w, x, y, z] = self.rotation(time)?;
+        Some([
+            Vec3::new(
+                1.0 - 2.0 * (y * y + z * z),
+                2.0 * (x * y + w * z),
+                2.0 * (x * z - w * y),
+            ),
             Vec3::new(
                 2.0 * (x * y - w * z),
-                w * w - x * x + y * y - z * z,
+                1.0 - 2.0 * (x * x + z * z),
                 2.0 * (y * z + w * x),
-            )
-            .normalized(),
-        )
+            ),
+            Vec3::new(
+                2.0 * (x * z + w * y),
+                2.0 * (y * z - w * x),
+                1.0 - 2.0 * (x * x + y * y),
+            ),
+        ])
+    }
+
+    /// Angles in elevation and azimuth, rad, at which the antenna sees the direction
+    /// `towards`. `None` outside the time covered.
+    ///
+    /// These are the angles of NISAR's antenna patterns (`EL-AND-AZ` in isce3's
+    /// `cxx/isce3/antenna/Frame.icc`): the angle from the boresight, split in proportion
+    /// to the components along the two axes.
+    pub fn antenna_angles(&self, time: f64, towards: Vec3) -> Option<(f64, f64)> {
+        let u = towards.normalized();
+        let [x, y, z] = self.axes(time)?.map(|axis| axis.dot(u));
+        let across = x.hypot(y);
+        if across == 0.0 {
+            return Some((0.0, 0.0));
+        }
+        let angle = across.atan2(z) / across;
+        Some((angle * x, angle * y))
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::orbit::StateVector;
 
     /// Inclined circular orbit seen from the rotating Earth.
-    fn orbit() -> Orbit {
+    pub(crate) fn orbit() -> Orbit {
         let state = |t: f64| {
             let (radius, rate, inclination) = (7.118e6, 1.0512e-3, 98.4f64.to_radians());
             let (sin_u, cos_u) = (rate * t + 0.7).sin_cos();
@@ -456,6 +495,16 @@ mod tests {
         let attitude = Attitude::new(vec![(0.0, turn(0.0)), (3.0, flipped)]).unwrap();
         let axis = attitude.azimuth_axis(1.5).unwrap();
         assert!(axis.distance(Vec3::new(0.0, 0.002f64.cos(), 0.002f64.sin())) < 1e-9);
+        let axes = attitude.axes(1.5).unwrap();
+        assert!(axes[0].cross(axes[1]).distance(axes[2]) < 1e-12);
+        // Boresight and azimuth axis are turned in the plane they span.
+        let towards = Vec3::new(0.0, (-0.002f64).sin(), 0.002f64.cos());
+        let (el, az) = attitude.antenna_angles(1.5, towards * 9e5).unwrap();
+        assert!(el.abs() < 1e-9 && az.abs() < 1e-9);
+        let (el, az) = attitude.antenna_angles(1.5, axes[0] + axes[2]).unwrap();
+        assert!((el - std::f64::consts::FRAC_PI_4).abs() < 1e-9 && az.abs() < 1e-9);
+        let (el, az) = attitude.antenna_angles(1.5, axes[2] + axes[1]).unwrap();
+        assert!(el.abs() < 1e-9 && (az - std::f64::consts::FRAC_PI_4).abs() < 1e-9);
         assert_eq!(attitude.azimuth_axis(3.1), None);
         assert_eq!(attitude.azimuth_axis(-0.1), None);
         assert_eq!(Attitude::new(vec![(0.0, turn(0.0))]), None);

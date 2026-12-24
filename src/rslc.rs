@@ -86,6 +86,18 @@ pub struct DopplerTable {
 }
 
 impl DopplerTable {
+    /// `values` run along the ranges first. `None` unless both axes have at least two
+    /// increasing values and there is a value for each pair.
+    pub fn new(times: Vec<f64>, ranges: Vec<f64>, values: Vec<f64>) -> Option<Self> {
+        let sound = |axis: &[f64]| axis.len() >= 2 && axis.windows(2).all(|w| w[0] < w[1]);
+        let complete = values.len() == times.len() * ranges.len();
+        (sound(&times) && sound(&ranges) && complete).then_some(Self {
+            times,
+            ranges,
+            values,
+        })
+    }
+
     /// Interpolated value, Hz, of the nearest point covered. The time is that at
     /// which the target is in the middle of the beam, not that of zero Doppler.
     pub fn value(&self, time: f64, range: f64) -> f64 {
@@ -127,6 +139,11 @@ impl RslcFile {
 
     fn in_swath(&self, frequency: char, name: &str) -> String {
         self.path(paths::SWATHS, &format!("frequency{frequency}/{name}"))
+    }
+
+    /// Reference of the line times in the file.
+    pub fn epoch(&self) -> Result<UtcTime> {
+        l0b::epoch(&self.file, &self.path(paths::SWATHS, paths::TIME))
     }
 
     /// The orbit used for focusing, with times in seconds since `epoch`.

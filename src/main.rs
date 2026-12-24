@@ -110,8 +110,12 @@ fn run() -> Result<(), Box<dyn Error>> {
         ["focus", options @ ..] => real::focus(options),
         #[cfg(feature = "hdf5")]
         ["compare", options @ ..] => real::compare(options),
+        #[cfg(feature = "hdf5")]
+        ["reflectors", options @ ..] => real::reflectors(options),
         #[cfg(not(feature = "hdf5"))]
-        ["focus" | "compare", ..] => Err("this needs a build with --features hdf5".into()),
+        ["focus" | "compare" | "reflectors", ..] => {
+            Err("this needs a build with --features hdf5".into())
+        }
         ["help" | "--help" | "-h"] => {
             println!("{USAGE}\n\n{}", bench::USAGE);
             #[cfg(feature = "hdf5")]

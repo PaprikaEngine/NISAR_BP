@@ -1,12 +1,17 @@
 # Focusing real NISAR data
 
 `nisar-bp focus` applied to an L0B product, compared with the official RSLC product
-of the same pass. **The data focus**: over land, the image agrees with the RSLC to
-0.04 m, with a coherence of 0.98. Not reproduced are the RSLC's absolute phase and
-power, which vary with range, and its suppression of interference; see "Open".
+of the same pass. **From the L0B and public ancillary files alone, the complex image
+agrees with the RSLC**: across the whole swath the phase is within 0.01 rad and, where
+everything was recorded, the power within 0.2 dB, without any constant or slope taken off, and the coherence is 0.97 to
+0.98 over the sea and 0.97 to 0.99 over land. Nothing was fitted to the RSLC.
+
+This is agreement with isce3, whose formulas and calibration files are used, not proof
+of absolute accuracy: no surveyed target is in the scene. See "Open".
 
 - L0B: `NISAR_L0_PR_RRSD_038_024_A_148S_20261212T202843_20261212T202851_P05036_F_J_001.h5`
 - RSLC: `NISAR_L1_PR_RSLC_038_024_A_017_2005_DHDH_M_20261212T202846_20261212T202902_P05036_N_P_J_001.h5`
+- Orbit, attitude, antenna and calibration files: [ancillary.md](ancillary.md)
 - Terrain: Copernicus GLO-30 plus the EGM2008 geoid (`/data/out/dem/`)
 - "isce3" is commit `eb8eaf6e` of <https://github.com/isce-framework/isce3>; the
   product was made with 0.25.21. "focus.py" is `nisar/workflows/focus.py` there.
@@ -17,48 +22,190 @@ ascending, looking left. The scene is mostly sea, with Tanegashima at far range.
 ## Use
 
 ```sh
-# On the grid of the RSLC: lines, samples
-nisar-bp focus --input L0B.h5 --rslc RSLC.h5 --radar-grid 7000:7512,24400:24912 \
-    --dem dem.tif --geoid geoid.tif --output harbour
-nisar-bp compare --image harbour --rslc RSLC.h5
+# From the L0B and ancillary files, in latitude and longitude
+nisar-bp focus --input L0B.h5 --orbit MOE.xml --attitude NRP.xml \
+    --ext-cal EXT_CAL.yaml --antenna-pattern ANTPAT.h5 --int-cal INT_CAL.h5 --rfi on \
+    --box 30.715,130.975,30.745,131.01 --spacing 0.00005 \
+    --dem dem.tif --geoid geoid.tif --output geo
 
-# In latitude and longitude
-nisar-bp focus --input L0B.h5 --rslc RSLC.h5 --box 30.715,130.975,30.745,131.01 \
-    --spacing 0.00005 --dem dem.tif --geoid geoid.tif --output geo
+# The same on the grid of the RSLC: lines, samples
+nisar-bp focus ... --doppler attitude --rslc RSLC.h5 \
+    --radar-grid 7000:7512,24400:24912 --output harbour
+nisar-bp compare --image harbour --rslc RSLC.h5
 ```
 
 The outputs are `.c64` (complex `f32`), `.coverage`, `.txt` (parameters) and `.png`. While
-it runs there is also `.progress`; `--resume` goes on with such an image.
-Without `--rslc` the orbit and attitude in the L0B product are used, and the range
-delay, which that product does not contain, is missing: +52 m in range here.
+it runs there is also `.progress`; `--resume`, with the same options, goes on with such
+an image. `--backend vulkan` uses a GPU.
+
+- **With `--rslc`**, orbit, attitude, Doppler centroid and range delay come from there
+  unless given otherwise. Without, orbit and attitude are those in the L0B, the
+  centroid follows from the attitude, and without `--ext-cal` the range delay is missing:
+  +52 m in range here.
+- **Antenna pattern, calibration, and removal of interference are off by default.** The
+  first two are on as soon as their files are given; the last changes the data, so it has
+  to be asked for with `--rfi on`. Phase and scale of `--ext-cal` are applied only
+  together with the pattern, as isce3's files assume; the delay always is.
+- All corrections are applied to the echoes, before back-projection, or are a factor for
+  each pixel afterwards. They are the same for both backends, and for any division into blocks.
+
+Changed since the first version:
+
+- `--doppler attitude` tabulates the centroid as isce3 does, for the azimuth *angle* 0.9°
+  in the frame of the antenna instead of a cone around its axis, and uses the attitude of
+  the RSLC if one is given, instead of always that of the L0B.
+- The default interpolation is `2x6` instead of 32 taps, which changes images slightly;
+  see [performance.md](performance.md) and "With the present defaults" below.
 
 ## Result
 
-All runs use the defaults, which are the RSLC's own parameters as found in isce3 and
-in the product, fixed before the first image was made. Nothing was fitted.
+"Before" is without the corrections, with orbit, centroid and delay from the RSLC.
+"Independent" has **nothing from the RSLC but the grid**: orbit `MOE`, attitude `NRP`, centroid
+from the attitude, delay, phase and scale from `EXT_CAL`, antenna pattern from `ANTPAT`,
+`INT_CAL` and the L0B, interference and calibration tone removed. The parameters are
+isce3's defaults or in the product. Phase is ours minus RSLC, power is ours over RSLC.
 
-### Position, orbit of the RSLC
+### Across the swath
+
+Strips of 24 lines over the whole swath, in 8 parts of 20 km; the first and the last contain
+pixels that were recorded only partly. Lines 3000 to 3024 were not looked at before
+everything was finished. Parts of lines 7600 to 7616 had served to find a mistake in the
+amplitude (see "Amplitude").
+
+| Lines | Channel | | Phase, peak to peak | Phase, slope over the swath | Power, peak to peak | Coherence of the parts |
+|---|---|---|---|---|---|---|
+| 3000 | A/HH | Before | 1.84 rad | -1.52 rad | 2.1 dB | 0.88 to 0.96 |
+| | | Independent | 0.002 rad | +0.001 rad | 0.20 dB | 0.88 to 0.98 |
+| | A/HV | Before | 1.94 rad | -1.62 rad | 2.8 dB | 0.71 to 0.94 |
+| | | Independent | 0.003 rad | -0.001 rad | 0.20 dB | 0.84 to 0.98 |
+| | B/HH | Before | 1.49 rad | -0.25 rad | 2.3 dB | 0.80 to 0.94 |
+| | | Independent | 0.003 rad | -0.001 rad | 0.32 dB | 0.94 to 0.98 |
+| 7600 | A/HH | Before | 1.61 rad | -1.38 rad | 1.9 dB | 0.87 to 0.96 |
+| | | Independent | 0.002 rad | +0.000 rad | 0.29 dB | 0.87 to 0.98 |
+| | A/HV | Before | 1.71 rad | -1.49 rad | 4.0 dB | 0.59 to 0.91 |
+| | | Independent | 0.002 rad | +0.002 rad | 1.03 dB | 0.75 to 0.98 |
+| | B/HH | Before | 1.27 rad | -0.11 rad | 3.4 dB | 0.76 to 0.93 |
+| | | Independent | 0.005 rad | +0.000 rad | 0.46 dB | 0.92 to 0.98 |
+
+"Independent", only the ranges that were recorded completely, as one number for the swath.
+"Amplitude" is that of the part of our image that is coherent with the RSLC:
+
+| Channel | Coherence | Phase | Amplitude | Power |
+|---|---|---|---|---|
+| A/HH, lines 3000 / 7600 | 0.983 / 0.983 | -0.004 / -0.004 rad | -0.03 / -0.04 dB | +0.12 / +0.11 dB |
+| A/HV | 0.979 / 0.979 | -0.003 / -0.003 rad | -0.17 / -0.18 dB | +0.01 / +0.00 dB |
+| B/HH | 0.982 / 0.981 | -0.004 / -0.003 rad | -0.04 / -0.06 dB | +0.12 / +0.11 dB |
+
+What each step does, lines 7600 to 7624:
+
+| | A/HH | A/HV | B/HH |
+|---|---|---|---|
+| Phase, peak to peak: before | 1.61 rad | 1.71 rad | 1.27 rad |
+| with pattern and calibration | 0.006 rad | 0.005 rad | 0.020 rad |
+| with interference removed, too | 0.002 rad | 0.002 rad | 0.005 rad |
+| Coherence of the whole strip: before | 0.745 | 0.641 | 0.805 |
+| with pattern and calibration | 0.930 | 0.806 | 0.877 |
+| with interference removed, too | 0.958 | 0.958 | 0.967 |
+
+- **The antenna pattern was the cause of the curves of phase and power.** It takes the
+  phase from 1.3 to 1.7 rad peak to peak down to 0.02 rad or less, in both bands and
+  polarisations. The constant, +1.05 rad in the harbour, goes as well, so there is no
+  absolute offset left either.
+- **Interference was the main cause of the loss of coherence**, above all in HV.
+- The lowest coherence in the "Independent" rows is in the first part, 886 to 906 km,
+  and comes only from pixels that were not fully recorded. Where they are, it is 0.97 to
+  0.98 from the first sample on.
+- With orbit, attitude, centroid and delay from the RSLC instead, all else being equal,
+  the image is the same to 1e-4 where fully recorded: the RSLC contains the same orbit and
+  attitude.
+
+### With the present defaults
+
+The tables on this page were made with an interpolation by 32 taps, on the CPU, and the strips
+in blocks of 1024 pixels. The program with these options still gives the same images: to
+5e-6 rad in the harbour, and to 5e-5 rms or better in the strips of A/HH and B/HH, lines 3000.
+With the present defaults, `2x6` and blocks of 512, "Independent" becomes:
+
+| | Along track | Slant range | Coherence | Phase | Power |
+|---|---|---|---|---|---|
+| Harbour, A/HH | +0.012 m | +0.024 m | 0.990 | -0.006 rad | +0.09 dB |
+| Harbour, A/HV | +0.010 m | +0.023 m | 0.973 | -0.005 rad | +0.14 dB |
+| Harbour, B/HH | +0.016 m | +0.038 m | 0.986 | -0.005 rad | +0.12 dB |
+
+| Lines 3000 to 3024 | Phase, peak to peak | Power, peak to peak | Coherence of the parts | Fully recorded ranges: coherence, phase, power |
+|---|---|---|---|---|
+| A/HH | 0.002 rad | 0.07 dB | 0.90 to 0.98 | 0.983, -0.004 rad, +0.11 dB |
+| A/HV | 0.004 rad | 0.55 dB | 0.81 to 0.98 | 0.979, -0.003 rad, +0.01 dB |
+| B/HH | 0.002 rad | 0.07 dB | 0.98 to 0.98 | 0.982, -0.004 rad, +0.12 dB |
+
+**Only pixels that were recorded partly differ visibly**, all in the first part. A kernel of 6
+fine samples can use echoes closer to the edge of the receive window than one of 32 taps.
+For pixels with a coverage above about 0.4 this is a gain: at samples 760 to 780 of A/HH, with a
+coverage of 0.4 to 0.8, the coherence is 0.90 to 0.98 instead of 0.58 to 0.93. Next to them, pixels
+with a coverage of almost 0 now hold something, made from a few pulses and too bright. These
+raise the power of A/HV by 0.4 dB in that part, and lower its coherence from 0.84 to 0.81.
+`--min-coverage` removes them.
+
+A larger area of sea, lines 5000 to 5256 and samples 1000 to 17384 (4.2 million pixels, A/HH,
+on lavapipe): coherence 0.982, phase -0.003 rad, power +0.11 dB, offsets -0.001 m and
++0.005 m. Without the corrections the coherence was 0.924.
+
+### Position
 
 "Pixels" correlates complex pixels. A pixel is 4.45 m along track by 6.25 m in range.
-± is the standard deviation over chips of 128 x 128 pixels (64 x 64 for the swath).
+± is the standard deviation over chips of 128 x 128 pixels.
 
-| Patch | Along track | Slant range | Coherence |
-|---|---|---|---|
-| Harbour, A/HH | +0.039 ± 0.018 m | +0.024 ± 0.017 m | 0.981 |
-| Harbour, A/HV | +0.041 ± 0.020 m | +0.040 ± 0.037 m | 0.906 |
-| Harbour, B/HH | +0.040 ± 0.026 m | +0.077 ± 0.087 m | 0.954 |
-| Swath of 64 lines, A/HH | +0.008 ± 0.024 m | +0.014 ± 0.034 m | see below |
-| Ship at 932 km | -0.009 m | -0.006 m | 0.975 |
-| Ship at 957 km | +0.007 m | +0.001 m | 0.984 |
-| Ship at 962 km | -0.008 m | +0.005 m | 0.989 |
+| Harbour, lines 7000 to 7512 | | Along track | Slant range | Coherence | Phase | Power |
+|---|---|---|---|---|---|---|
+| A/HH | Before | +0.039 ± 0.018 m | +0.024 ± 0.017 m | 0.981 | +1.075 rad | -19.6 dB |
+| | Independent | +0.012 ± 0.011 m | +0.024 ± 0.016 m | 0.990 | -0.006 rad | +0.09 dB |
+| A/HV | Before | +0.041 ± 0.020 m | +0.040 ± 0.037 m | 0.906 | -2.064 rad | -20.0 dB |
+| | Independent | +0.010 ± 0.009 m | +0.023 ± 0.014 m | 0.973 | -0.005 rad | +0.14 dB |
+| B/HH | Before | +0.040 ± 0.026 m | +0.077 ± 0.087 m | 0.954 | | |
+| | Independent | +0.016 ± 0.013 m | +0.037 ± 0.077 m | 0.986 | -0.005 rad | +0.12 dB |
 
-This is agreement with the RSLC, not absolute accuracy: no surveyed target was used.
+Over the sea, in the strips above, the offsets in A are 0.003 to 0.007 m along track and
+0.009 to 0.012 m in range.
+
+Over land there was an offset of 0.04 m along track that the sea did not show. **Most of it was
+the antenna pattern**: a target drifts through the elevation pattern while it is in the
+beam, so the pattern puts a phase ramp on the aperture. With the pattern alone 0.017 m
+remain, with everything 0.012 m, 0.3 % of a pixel. This rest is not explained. It is
+not a matter of heights: 20 m more move the image by -0.048 m, or 2.4 mm per metre, but the rest
+varies by only -0.24 ± 0.11 mm per metre within the patch.
+
+### Impulse response
+
+Bright, compact targets in the harbour, this image / RSLC. They are ships and buildings, not
+corner reflectors, so their widths are not the resolution of the system. That both
+images show the same response is the point.
+
+| Line, sample | Along, -3 dB | Range, -3 dB | Along PSLR | Range PSLR | Phase | Power |
+|---|---|---|---|---|---|---|
+| 7171, 24550 | 5.82 / 5.80 m | 7.21 / 7.15 m | -10.8 / -10.7 dB | -12.2 / -11.8 dB | -0.009 rad | +0.02 dB |
+| 7130, 24526 | 6.23 / 6.22 m | 7.61 / 7.53 m | -17.7 / -17.6 dB | -14.9 / -14.9 dB | -0.019 rad | +0.04 dB |
+| 7061, 24562 | 4.59 / 4.59 m | 7.05 / 7.00 m | -4.3 / -4.3 dB | -7.6 / -7.5 dB | -0.005 rad | +0.01 dB |
+| 7179, 24608 | 4.64 / 4.63 m | 7.75 / 7.71 m | -6.4 / -6.4 dB | -17.7 / -17.0 dB | -0.004 rad | +0.03 dB |
+| 7465, 24634 | 5.41 / 5.38 m | 7.26 / 7.25 m | -10.3 / -10.2 dB | -10.0 / -10.1 dB | -0.021 rad | +0.01 dB |
+
+Ships on the sea, 160 x 160 pixels around each, A/HH:
+
+| Line, sample | Slant range | Coherence before | Independent | Along, -3 dB | Range, -3 dB | Along PSLR | Range PSLR |
+|---|---|---|---|---|---|---|---|
+| 6371, 7638 | 932 km | 0.975 | 0.990 | 6.79 / 6.80 m | 7.64 / 7.62 m | -4.9 / -4.8 dB | -10.1 / -10.0 dB |
+| 6037, 11655 | 957 km | 0.984 | 0.995 | 8.61 / 8.66 m | 8.26 / 8.30 m | -4.5 / -4.5 dB | -16.5 / -16.7 dB |
+| 3490, 12514 | 962 km | 0.989 | 0.997 | 10.93 / 11.01 m | 8.11 / 8.12 m | -4.5 / -4.5 dB | -9.7 / -9.6 dB |
+
+For a point, theory gives 0.886 x 6 m x 0.895 (speed on the ground over that in
+orbit) = 4.8 m along track. In range it gives 0.886 x 7.49 m = 6.64 m without a
+window; the first target has 6.63 m then, and 7.13 m with the Kaiser window, before
+interference is removed.
 
 ### Position, forecast orbit of the L0B
 
 On a radar grid the orbit nearly cancels, since it also places the pixels: +0.070 m
 along track, +0.023 m in range, coherence 0.979. On the *geographic* grid it matters.
-The forecast orbit is 20.3 m ahead of the RSLC's medium-precision one, 2.8 m to the
+The forecast orbit is 20.3 m ahead of the medium-precision one, 2.8 m to the
 right and 11.2 m below it, and the image moves accordingly:
 
 | | East | North |
@@ -66,71 +213,61 @@ right and 11.2 m below it, and the image moves accordingly:
 | Measured (correlation of magnitudes) | -13.6 m | +15.1 m |
 | Predicted from the two orbits | -14.1 m | +14.5 m |
 
-A product for mapping therefore needs a better orbit than that in the L0B.
-
-### Impulse response
-
-Bright, compact targets, this image / RSLC. They are ships and buildings, not
-corner reflectors, so their widths are not the resolution of the system. That both
-images show the same response is the point.
-
-| Line, sample | Along, -3 dB | Range, -3 dB | Along PSLR | Range PSLR |
-|---|---|---|---|---|
-| 7171, 24550 | 5.80 / 5.80 m | 7.13 / 7.15 m | -10.9 / -10.7 dB | -12.2 / -11.8 dB |
-| 7130, 24526 | 6.22 / 6.22 m | 7.51 / 7.53 m | -17.8 / -17.6 dB | -15.0 / -14.9 dB |
-| 7061, 24562 | 4.59 / 4.59 m | 6.96 / 7.00 m | -4.4 / -4.3 dB | -7.5 / -7.5 dB |
-| 6371, 7638 (ship) | 6.75 / 6.80 m | 7.55 / 7.62 m | -5.0 / -4.8 dB | -10.1 / -10.0 dB |
-
-For a point, theory gives 0.886 x 6 m x 0.895 (speed on the ground over that in
-orbit) = 4.8 m along track. In range it gives 0.886 x 7.49 m = 6.64 m without a
-window; the first target has 6.63 m then, and 7.13 m with the Kaiser window.
+A product for mapping therefore needs an orbit file. With `MOE`, and without
+any RSLC, the geographic image is the same to 1e-6 as with orbit, attitude and centroid
+from the RSLC.
 
 ### Phase
 
 The RSLC carries `exp(-j 4π r / λ)` with `r` the range of the *grid*; focus.py
-(`get_range_deramp`) says so, and `focus --radar-grid` applies it. What remains,
-ours minus RSLC, is smooth. Within the harbour patch: mean +1.054 rad, -0.10 rad
-from near to far range, +0.01 rad along track, and 0.004 rad of scatter between cells
-of 64 x 64 pixels. Across the swath it is not constant:
+(`get_range_deramp`) says so, and `focus --radar-grid` applies it.
 
-| Slant range, km | 896 | 921 | 940 | 966 | 992 | 1017 | 1037 |
-|---|---|---|---|---|---|---|---|
-| A/HH phase, rad | 2.79 | 2.15 | 2.68 | 2.58 | 2.05 | 1.66 | 1.08 |
-| A/HH power, dB | -17.8 | -17.9 | -17.9 | -18.5 | -18.4 | -20.0 | -19.5 |
-| A/HH coherence | 0.966 | 0.951 | 0.956 | 0.938 | 0.914 | 0.885 | 0.976 |
-| A/HV minus A/HH phase, rad | -3.03 | -3.09 | -3.10 | 3.10 | 3.14 | 3.13 | 3.14 |
+**`differentialPhase` is subtracted**: the RSLC is our image times `exp(-j phase)`, -167°
+for HV. With the pattern corrected, the other sign would leave 0.45 rad (26°); this one
+leaves 0.003 rad.
 
-The absolute power means nothing, as our images are not calibrated; its variation
-over 3 dB does.
+The phase is sensitive to heights through the delay in the troposphere: one metre is
+0.025 rad. An image of the sea made with a height of 30 instead of 26.5 m was off by
+0.09 rad.
 
-- The phase is that of range, not time: 1.6 s earlier it is the same to 0.04 rad, and
-  the power to 0.6 dB.
-- HH and HV have the same curve to about 0.1 rad.
-- **Likely cause: the antenna pattern.** focus.py divides the compressed pulses by
-  the *complex* two-way elevation pattern; we do not. The pattern comes from a file
-  that is not public with the product, and the product's own
-  `elevationAntennaPattern` is 1 everywhere. So this could not be checked. Range
-  spreading, which the RSLC also corrects, is only 1.4 dB over the swath.
+### Amplitude
+
+Pixels are the square root of beta nought, as in the RSLC. The scale factor in `EXT_CAL` is
+tied to how isce3 normalises (`prep_rangecomp` in focus.py), which `focus` follows. At
+first our power was 1.2 dB too high: the range filter with a Kaiser taper was not
+normalised in the same way as isce3's. This was found by running isce3's own functions
+on 16 x 300 pixels. They reproduce the RSLC there (coherence 1.00000, 0.0005 rad,
+0.003 dB). What remains, +0.1 dB of power in
+HH, is mostly incoherent: the coherent part of the amplitude is within 0.06 dB, over land
+even 0.003 dB.
 
 ### GPU against CPU
 
-Vulkan `f32` on lavapipe against the CPU in `f64`, on two real patches:
+Vulkan `f32` on lavapipe against the CPU in `f64`, both with `2x6`, with all corrections. The
+limits are for pixels above -20 dB of the peak:
 
-| | Harbour, radar | Harbour, geographic | Limit |
-|---|---|---|---|
-| Largest phase difference above -20 dB of the peak | 5.6e-4 rad | 4.2e-4 rad | 5e-3 |
-| Largest relative magnitude difference, same pixels | 4.0e-4 | 2.9e-4 | 1e-3 |
-| Largest phase difference above -40 dB | 2.0e-3 rad | 2.4e-3 rad | |
+| | Pixels above -20 dB | Phase, at most | Magnitude, at most | rms |
+|---|---|---|---|---|
+| Limit | | 5e-3 rad | 1e-3 | |
+| Harbour, A/HH | 413 | 5.4e-4 rad | 4.5e-4 | 1.1e-4 |
+| Harbour, A/HV | 3274 | 5.8e-4 rad | 5.0e-4 | 9.9e-5 |
+| Whole swath, lines 3000 to 3024, A/HH | 11684 | 6.7e-4 rad | 7.0e-4 | 9.6e-5 |
+| Sea, 64 x 512 pixels at line 5000, sample 8000 | 29270 | 1.4e-3 rad | **1.04e-3** | 1.6e-4 |
+| The same without corrections | 29149 | 1.3e-3 rad | **1.06e-3** | 1.6e-4 |
+
+In the patch of sea, where nearly all pixels are above -20 dB, one pixel in 29000 is slightly
+beyond the limit in magnitude, with the corrections and without. So they make no difference
+between the backends, as they should not. Without corrections and with 32 taps, the
+harbour had 5.6e-4 rad and 4.0e-4 on the radar grid, 4.2e-4 rad and 2.9e-4 on the
+geographic one.
 
 ### Speed
 
-See [performance.md](performance.md). The figures on this page were made with the
-interpolation by 32 taps, the default at that time. With the present default, `2x6`, the
-comparison with the RSLC gives the same coherence, phase and offsets in the harbour.
+See [performance.md](performance.md), also for what the corrections cost: 0.6 s for the harbour.
 
 ## What real data required
 
-Each line is the harbour patch with one setting changed.
+Each line is the harbour patch with one setting changed, before the corrections above.
 
 | Change | Along track | Range | Coherence |
 |---|---|---|---|
@@ -139,28 +276,36 @@ Each line is the harbour patch with one setting changed.
 | `--range-delay none` | +0.84 m | +51.97 m | 0.02 |
 | `--troposphere off` | +0.09 m | +3.29 m | 0.64 |
 | `--doppler 0` | unreliable | unreliable | 0.37 |
-| `--doppler attitude` | +0.03 m | +0.03 m | 0.975 |
+| `--doppler attitude` (attitude of the L0B) | +0.03 m | +0.03 m | 0.975 |
 | `--range-window none` | +0.04 m | +0.02 m | 0.970 |
 | `--balance intervals` | +0.04 m | +0.02 m | 0.981 |
 | `--balance none` | +0.04 m | +0.02 m | 0.980 |
 
 - **Exact timing.** The shift is the expected one: half the way flown in 6.9 ms.
-- **Range delay.** `commonDelay` in the RSLC, -53.24 m. It refers to the first sample
-  of the replica as the start of the pulse. This crate centres the pulse, which
-  differs by 1.25 m, so with a calibration value the axis follows isce3.
+- **Range delay.** -53.24 m. It does not come out of the internal calibration, but was
+  measured on corner reflectors in Oklahoma (`EXT_CAL`, `commonDelay` in the RSLC). It
+  refers to the first sample of the replica as the start of the pulse. This crate centres
+  the pulse, which differs by 1.25 m, so with a calibration value the axis follows isce3.
 - **Troposphere.** isce3's `tsx` model, 2.3 m at the zenith. The RSLC contains it.
 - **The beam does not point to zero Doppler**, but to about 950 Hz (A) or 1010 Hz (B):
-  the antenna's azimuth beam is 0.9° off (`azimuth_boresight_deg`,
-  `share/nisar/defaults/focus.yaml`). The L0B does not say so. Attitude plus this angle
-  is nearly as good as the table in the RSLC. The aperture of a pixel lies about
-  2.3 s before its zero-Doppler time.
+  the antenna's azimuth beam is 0.9° off. isce3 has this number in its default
+  configuration (`azimuth_boresight_deg`), and the measured patterns confirm it; see
+  [ancillary.md](ancillary.md). With the attitude it gives the table in the RSLC. The
+  aperture of a pixel lies about 2.3 s before its zero-Doppler time.
 - **Beam and window.** The RSLC is focused to 6 m along track without a window, and
   in range with a replica tapered by a Kaiser window of 1.6.
-- **Pulse intervals and gaps.** Weighting pulses hardly matters here: coherence does
-  not tell the three settings apart, and by the residual power the simpler
-  `intervals` is even 0.1 dB better than the default `gaps`. The default restores the
-  amplitude, 0.3 dB here. In a simulation with gaps in a random place in most pulses
-  it is 0.997 of the true one instead of 0.867 (`tests/l0b.rs`).
+- **Pulse intervals and gaps.** Without the corrections above, weighting pulses hardly
+  mattered. With them, the default `gaps` is the best of the three (harbour, A/HH):
+
+  | `--balance` | Amplitude, coherent part | Difference from the RSLC, relative power | Coherence |
+  |---|---|---|---|
+  | `gaps` | +0.003 dB | -17.1 dB | 0.9901 |
+  | `intervals` | -0.312 dB | -16.9 dB | 0.9897 |
+  | `none` | -0.311 dB | -16.5 dB | 0.9888 |
+
+  It restores the amplitude; the gain in coherence is small. In a simulation with gaps in a random place in
+  most pulses the amplitude is 0.997 of the true one with compensation instead of 0.867
+  (`tests/l0b.rs`).
 - **The first 615 pulses are invalid**: `calType` 255 and no valid sub-swath, though
   the samples are not zero. 14 more pulses are for calibration.
 - **`basebandPhaseCorrection`** is the constant 2.880 rad here, as the receive window
@@ -170,19 +315,25 @@ Each line is the harbour patch with one setting changed.
 
 ### Interference
 
-Coherence falls to 0.87 in HH and 0.63 in HV over the sea. The RSLC was cleaned of
-the calibration tone and of interference; `focus` does neither. Test: range
-frequencies at which our power exceeds the RSLC's by over 1.5 dB, chosen on 24 lines,
-were removed, and the coherence measured on 24 *other* lines:
+The RSLC's metadata names the method: "tone-rank", with blocks of 512 pulses and 1024
+samples, after removal of the calibration tone. `--rfi on` does the same (`src/rfi.rs`,
+after `isce3/signal/rfi_tone_rank.py`): in each block, spectral bins with a
+power beyond what 0.05 % of undisturbed ones have are replaced from the pulses before and
+after. This is not the eigenvalue method (ST-EVD) that isce3 also has.
 
-| | Frequencies removed | Coherence before | after |
-|---|---|---|---|
-| A/HH, 8 ranges | 1 to 10 % | 0.88 to 0.97 | 0.93 to 0.97 |
-| A/HV, 8 ranges | 8 to 17 % | 0.67 to 0.86 | 0.91 to 0.95 |
+Checks against the RSLC's own record of what it found (`metadata/RFI`, 30 x 52 blocks
+in A, 30 x 14 in B): mean power, ratio of interference and share of pulses hit agree to
+4e-5 or better in all but the outermost blocks in range.
 
-So most of the loss is narrow-band power that only our image has. In HV it is 20 to
-110 % of the signal. The lines most obvious in the raw data (0, 4.12 and 9.88 MHz) are
-only a part of it. The remaining loss is not explained.
+**The outermost blocks differ because of a defect in isce3.** Blocks at the edges of the
+swath are only partly filled, and isce3 leaves in the rest what the previous block of
+pulses had there. Ours is zero. In the first block of pulses, where nothing was left
+over, both agree to 5e-7. This concerns the first 512 and the last 1000 or so raw
+samples. At near range it does not show in the image; in the last 256 fully recorded
+samples of A the coherence is lower than elsewhere (0.94 HH, 0.95 HV), which may or may not
+be this.
+
+Strong targets are not harmed: see "Impulse response", the ships in particular.
 
 ## Coverage
 
@@ -191,48 +342,62 @@ the RSLC grid (1520 per second, line 0 at 20:28:46):
 
 | Sample | Slant range | Fully focused here | RSLC, from line |
 |---|---|---|---|
-| 900 | 889.9 km | 1130 to 8788 | 1152 |
-| 13000 | 965.5 km | 1578 to 8895 | 1602 |
-| 25800 | 1045.4 km | 2043 to 8997 | 2067 |
+| 900 | 889.9 km | 1150 to 8769 | 1152 |
+| 13000 | 965.5 km | 1600 to 8874 | 1601 |
+| 25800 | 1045.4 km | 2067 to 8974 | 2067 |
 
-The 22 to 24 lines (0.015 s) of difference are not explained. Sample 600 is never
-fully focused here. The RSLC goes on after line 9000 with the next L0B granule. The
-fully focused part of this file is thus about 4.6 to 5 s of 8 s.
+An earlier version of this table had 22 to 24 lines of difference. That was a mistake:
+its limits were taken from `.coverage`, which has whole percent, so that 99.5 % counts as
+100. The program's own summary (`fully_focused`) is exact. The 0 to 2 lines that remain are due
+to isce3's approximate length of the aperture (`get_sar_duration`), which is up to 2.2
+lines more on each side.
+
+Sample 600 is never fully focused here. The RSLC goes on after line 9000 with the next L0B
+granule. The fully focused part of this file is thus about 4.6 to 5 s of 8 s.
 
 `.coverage` has the share for each pixel, and `--min-coverage` blanks those below a
 limit.
+
+## Corner reflectors
+
+None of the reflectors in NISAR's files (versions 004 to 008) is in this scene, or
+within 6000 km of it. `nisar-bp reflectors` measures position errors and impulse responses
+of those in an image; [ancillary.md](ancillary.md) lists the sites. On simulated echoes with a
+survey a year old the error is 1 mm, and a survey that is wrong by 2 m is found out
+(`tests/l0b.rs`). Tides of the solid Earth and the ionosphere are not allowed for;
+at L band the latter can be metres.
 
 ## Open
 
 Unexplained:
 
-- The constant phase, +1.05 rad in the harbour in HH.
-- The 0.04 m along track over land, seen in both polarisations and both frequencies,
-  but not on ships. It is twice the scatter between chips.
-- In B/HH the phase across the swath has another shape than in A/HH: the difference
-  goes from -1.0 to +0.5 rad.
-- The sign of `differentialPhase` for HV (-2.915 rad). HV minus HH is about 3.14 rad,
-  which leaves 0.23 rad with either sign.
+- 0.012 m along track over land, 0.3 % of a pixel.
+- In HV over the sea the coherent part of our amplitude is 0.3 dB below the RSLC's, while
+  the power agrees to 0.1 dB. Over land it is 0.1 dB, and in HH there is less than 0.06 dB.
+- A coherence of 0.98 instead of 1 over the sea, although isce3's functions reach
+  1.00000 with the same input. The largest difference in method that is left is that
+  isce3 resamples the pulses to a uniform interval (`BLU`) and fills the gaps thereby,
+  while we back-project the pulses as they are. That this is the cause was not shown.
 
 Not verified:
 
-- The antenna pattern as the cause of the phase and power curves.
-- Absolute position, and radiometry. Point responses on corner reflectors.
+- **Absolute position and radiometry**, and point responses on corner reflectors. All
+  calibration values are taken over from NISAR.
+- VV and VH, which this acquisition does not have.
 - Changes of the receive window or pulse mode within an aperture; right-looking or
   descending passes; bandwidths of 40 and 80 MHz; other acquisitions.
 - Terrain of high relief. The island is low.
 
 Missing for a full product:
 
-- Removal of interference and of the calibration tone.
-- Correction of the antenna pattern, and radiometric and phase calibration.
 - Apertures that span several L0B granules.
-- Orbit files other than those within the L0B and RSLC products.
 - Ionosphere. The RSLC does not correct it either.
+- Tides of the solid Earth.
 
 ## Pictures
 
-In `/data/out/run/`, not in the repository: `geo_harbour.png` (map projection, north
+Without the corrections, in `/data/out/run/`, not in the repository: `geo_harbour.png` (map projection, north
 up), `harbour.png`, `harbour_hv.png`, `harbour_b.png` (radar grid), `ship1.png` to
 `ship3.png`, `zerodop.png` (wrong centroid). Next to each is the complex image and a
-text file with all parameters.
+text file with all parameters. The runs with corrections are
+in `/data/out/cal/`, those with the present defaults in `/data/out/merged/`.

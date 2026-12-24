@@ -7,30 +7,36 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::mpsc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
 use nisar_bp::{
     analysis::{AxisResponse, ImageDifference},
+    ancillary::{self, ExternalCalibration},
+    antenna::{AntennaPattern, calibration_tone},
     bp_vulkan::{DEFAULT_WORKGROUP_SIZE, VulkanBackprojector, VulkanConfig},
     compare::{
-        Agreement, Correlate, OffsetStatistics, PhaseTrend, PointResponse, View, point_response,
-        point_targets,
+        Agreement, Correlate, OffsetStatistics, PhaseTrend, PointResponse, TARGET_CHIP, View,
+        point_response, point_targets,
     },
     dem::{Raster, Terrain},
     focus::{
         Backend, Balance, Centroid, EchoCache, FocusError, Focuser, GeographicGrid, Grid,
         NISAR_BORESIGHT, Prepared, RangeFilter, Settings,
     },
-    geolocation::LookSide,
+    geolocation::{Attitude, ConstantHeight, LookSide, locate_zero_doppler},
     geometry::{SPEED_OF_LIGHT, Timing},
     l0b::{ChannelId, L0bFile},
     orbit::{Orbit, WGS84},
+    pointing::Geometry,
     product::{Description, Product, ProductWriter},
     profile::Profile,
-    rslc::RslcFile,
+    reflectors::{Reflector, Sighting, find, in_service, parse_reflectors},
+    rfi::{Cleaning, ToneRank},
+    rslc::{DopplerTable, RadarGrid, RslcFile},
     sim::RangeWindow,
+    utc::UtcTime,
     vulkan::DeviceSelector,
 };
 use num_complex::{Complex32, Complex64};
@@ -47,7 +53,19 @@ focus options (real data; needs the feature hdf5):
                               product given with --rslc, with its phase convention
   --rslc <file>               RSLC product of the same pass; range delay and Doppler
                               centroid are taken from it, and the radar grid
-  --orbit l0b|rslc            source of the orbit (default: rslc if given)
+  --orbit l0b|rslc|<xml>      source of the orbit, or an ephemeris file such as MOE
+                              (default: rslc if given)
+  --attitude l0b|rslc|<xml>   source of the attitude, or a radar pointing file such
+                              as NRP; for --doppler attitude and --antenna-pattern
+                              (default: rslc if given)
+  --ext-cal <yaml>            external calibration file: range delay, and with
+                              --antenna-pattern also the phase of the channel and the
+                              radiometric scale, for an image in beta nought
+  --antenna-pattern <h5>      antenna pattern file (ANTPAT) ...
+  --int-cal <h5>              ... and internal calibration file (INT_CAL); the
+                              elevation pattern is divided out
+  --rfi on|off                remove interference (default: off)
+  --caltone on|off            remove the calibration tone (default: as --rfi)
   --dem <tif>[,<tif>...]      terrain heights above sea level, latitude/longitude
                               GeoTIFF (default: 0 everywhere)
   --geoid <tif>               height of the geoid, added to them
@@ -86,7 +104,14 @@ compare options (needs the feature hdf5):
   --with <name>               another output of focus, of the same pixels, to compare
                               with instead of an RSLC product; any grid
   --rslc <file>               the product whose grid it is on
-  --targets <n>               point-like targets to measure (default: 6)";
+  --targets <n>               point-like targets to measure (default: 6)
+
+reflectors options (surveyed corner reflectors; needs the feature hdf5):
+  --csv <file>                NISAR CORNER_REFLECTORS file; required
+  --image <name>              output of focus --radar-grid to look for them in ...
+  --rslc <file>               ... or an RSLC product, with --channel (default: A/HH)
+  --orbit rslc|<xml>          orbit to place them with (default: rslc)
+  --search <m>                distance from the expected place (default: 30)";
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -208,6 +233,12 @@ pub fn focus(args: &[&str]) -> Result<()> {
             "--radar-grid",
             "--rslc",
             "--orbit",
+            "--attitude",
+            "--ext-cal",
+            "--antenna-pattern",
+            "--int-cal",
+            "--rfi",
+            "--caltone",
             "--dem",
             "--geoid",
             "--height",
@@ -249,23 +280,72 @@ pub fn focus(args: &[&str]) -> Result<()> {
         ("l0b", _) => file.orbit(epoch)?,
         ("rslc", Some(rslc)) => rslc.orbit(epoch)?,
         ("rslc", None) => return Err(needs_rslc("--orbit rslc").into()),
-        (other, _) => return Err(invalid("--orbit", other)),
+        (path, _) => ancillary::read(path.as_ref(), |xml| ancillary::parse_orbit(xml, epoch))?,
+    };
+    let attitude_source =
+        args.get("--attitude")
+            .unwrap_or(if rslc.is_some() { "rslc" } else { "l0b" });
+    let read_attitude = || -> Result<Attitude> {
+        Ok(match (attitude_source, &rslc) {
+            ("l0b", _) => file.attitude(epoch)?,
+            ("rslc", Some(rslc)) => rslc.attitude(epoch)?,
+            ("rslc", None) => return Err(needs_rslc("--attitude rslc").into()),
+            (path, _) => {
+                ancillary::read(path.as_ref(), |xml| ancillary::parse_attitude(xml, epoch))?
+            }
+        })
+    };
+
+    let rasters = args.get("--dem").into_iter().flat_map(|v| v.split(','));
+    let terrain = Terrain {
+        elevation: rasters
+            .map(|p| Raster::open(p.as_ref()))
+            .collect::<std::result::Result<_, _>>()?,
+        geoid: args
+            .get("--geoid")
+            .map(|p| Raster::open(p.as_ref()))
+            .transpose()?,
+        offset: args.number("--height")?.unwrap_or(0.0),
+    };
+    // Extent of the tables of Doppler frequency and elevation.
+    let times = channel.times();
+    let (Some(&first), Some(&last)) = (times.first(), times.last()) else {
+        return Err("the product has no pulses".into());
+    };
+    let times = (first, last);
+    let ranges = (
+        channel.slant_range(0) - 1e3,
+        channel.slant_range(channel.n_samples() - 1) + 1e3,
+    );
+    let geometry = |attitude| Geometry {
+        orbit: &orbit,
+        attitude,
+        side,
+        ground: &terrain,
+        wavelength: SPEED_OF_LIGHT / channel.centre_frequency(),
     };
 
     let doppler_source =
         args.get("--doppler")
             .unwrap_or(if rslc.is_some() { "rslc" } else { "attitude" });
-    let centroid = match (doppler_source, &rslc) {
-        ("rslc", Some(rslc)) => Centroid::Table(rslc.doppler(id.frequency, epoch)?),
+    let needed = doppler_source == "attitude" || args.get("--antenna-pattern").is_some();
+    let attitude = needed.then(read_attitude).transpose()?;
+    let doppler = match (doppler_source, &rslc) {
+        ("rslc", Some(rslc)) => rslc.doppler(id.frequency, epoch)?,
         ("rslc", None) => return Err(needs_rslc("--doppler rslc").into()),
-        ("attitude", _) => Centroid::Attitude {
-            attitude: file.attitude(epoch)?,
-            boresight: NISAR_BORESIGHT,
-        },
-        _ => Centroid::Doppler(args.number("--doppler")?.expect("is given")),
+        ("attitude", _) => geometry(attitude.as_ref().expect("is needed")).doppler_centroid(
+            times,
+            ranges,
+            NISAR_BORESIGHT,
+        )?,
+        _ => {
+            let hertz = args.number("--doppler")?.expect("is given");
+            let axes = (vec![times.0, times.1], vec![ranges.0, ranges.1]);
+            DopplerTable::new(axes.0, axes.1, vec![hertz; 4]).ok_or("too few pulses")?
+        }
     };
 
-    let mut settings = Settings::nisar(centroid);
+    let mut settings = Settings::nisar(Centroid::Table(doppler.clone()));
     if let Some(resolution) = args.number("--azimuth-resolution")? {
         // At 3 m the beam would be twice that of the antenna.
         if !(2.0..=1000.0).contains(&resolution) {
@@ -290,7 +370,16 @@ pub fn focus(args: &[&str]) -> Result<()> {
             RangeFilter::Kaiser(beta.ok_or_else(|| invalid("--range-window", other))?)
         }
     };
+    let calibration = match args.get("--ext-cal") {
+        None => None,
+        Some(path) => Some(ancillary::read(path.as_ref(), |yaml| {
+            let file = ExternalCalibration::parse(yaml)?;
+            file.check_validity(epoch.plus(times.0))?;
+            file.channel(channel.bandwidth(), &polarisation)
+        })?),
+    };
     settings.range_delay = match (args.get("--range-delay"), &rslc) {
+        (None, _) if calibration.is_some() => calibration.map(|c| c.range_delay),
         (None, Some(rslc)) => Some(rslc.range_delay(id.frequency, &polarisation)?),
         (None | Some("none"), _) => None,
         _ => args.number("--range-delay")?,
@@ -329,17 +418,29 @@ pub fn focus(args: &[&str]) -> Result<()> {
     }
     let memory = (memory * f64::from(1 << 30)) as usize;
 
-    let rasters = args.get("--dem").into_iter().flat_map(|v| v.split(','));
-    let terrain = Terrain {
-        elevation: rasters
-            .map(|p| Raster::open(p.as_ref()))
-            .collect::<std::result::Result<_, _>>()?,
-        geoid: args
-            .get("--geoid")
-            .map(|p| Raster::open(p.as_ref()))
-            .transpose()?,
-        offset: args.number("--height")?.unwrap_or(0.0),
+    let rfi = switch("--rfi", false)?;
+    let tone = switch("--caltone", rfi)?;
+    if rfi || tone {
+        settings.cleaning = Some(Cleaning {
+            tone: tone.then(|| calibration_tone(&file, id)).transpose()?,
+            interference: rfi.then(ToneRank::default),
+            doppler: doppler.clone(),
+        });
+    }
+    settings.pattern = match (args.get("--antenna-pattern"), args.get("--int-cal")) {
+        (None, None) => None,
+        (Some(antenna), Some(instrument)) => {
+            let elevation = geometry(attitude.as_ref().expect("is needed"))
+                .elevation(times, ranges, &doppler)?;
+            let (antenna, instrument) = (antenna.as_ref(), instrument.as_ref());
+            let pattern = AntennaPattern::open(&file, id, antenna, instrument, elevation)?;
+            Some(Arc::new(pattern))
+        }
+        _ => return Err("--antenna-pattern and --int-cal need each other".into()),
     };
+    if settings.pattern.is_some() {
+        settings.calibration = calibration;
+    }
 
     let mut description = Description::default();
     // The deramping of the RSLC, as wavelength, for radar grids.
@@ -434,6 +535,7 @@ pub fn focus(args: &[&str]) -> Result<()> {
     description.set("input", name(input).unwrap_or_default());
     description.set("channel", id);
     description.set("epoch", epoch);
+    description.set("look_side", format!("{side:?}"));
     description.set("wavelength", SPEED_OF_LIGHT / channel.centre_frequency());
     description.set("orbit", orbit_source);
     description.set("doppler", doppler_source);
@@ -444,6 +546,19 @@ pub fn focus(args: &[&str]) -> Result<()> {
     description.set(
         "range_delay",
         delay.map_or("none".into(), |d| d.to_string()),
+    );
+    description.set("attitude", attitude_source);
+    for option in ["--ext-cal", "--antenna-pattern", "--int-cal"] {
+        description.set(&option[2..], args.get(option).unwrap_or("none"));
+    }
+    description.set("interference_removed", rfi);
+    description.set("calibration_tone_removed", tone);
+    description.set(
+        "amplitude",
+        match settings.calibration {
+            Some(_) => "square root of beta nought",
+            None => "of the raw data",
+        },
     );
     description.set("troposphere", settings.troposphere);
     description.set("timing", format!("{:?}", settings.timing));
@@ -457,7 +572,9 @@ pub fn focus(args: &[&str]) -> Result<()> {
         format!("{} + {} m", heights.join(" + "), terrain.offset),
     );
     if delay.is_none() {
-        println!("note: without --rslc or --range-delay, ranges contain the electronic delay");
+        println!(
+            "note: without --rslc, --ext-cal or --range-delay, ranges contain the electronic delay"
+        );
     }
 
     let focuser = Focuser::new(&channel, &orbit, settings)?;
@@ -945,7 +1062,15 @@ fn compare_images(image: &Product, reference: &Product) -> Result<()> {
         "block",
         "balance",
         "orbit",
+        "attitude",
         "doppler",
+        "range_delay",
+        "ext-cal",
+        "antenna-pattern",
+        "int-cal",
+        "interference_removed",
+        "calibration_tone_removed",
+        "amplitude",
     ];
     for key in differing {
         let (a, b) = (image.description.get(key), reference.description.get(key));
@@ -986,6 +1111,226 @@ fn compare_images(image: &Product, reference: &Product) -> Result<()> {
     let coverage = image.coverage.iter().zip(&reference.coverage);
     let differ = coverage.filter(|(a, b)| a != b).count();
     println!("coverage differs at {differ} pixels");
+    Ok(())
+}
+
+/// What the pixels of a radar image are, and the image.
+struct RadarImage {
+    grid: RadarGrid,
+    epoch: UtcTime,
+    side: LookSide,
+    source: RadarSource,
+}
+
+enum RadarSource {
+    /// With the Doppler centroid, Hz.
+    Focused(Box<Product>, f64),
+    Rslc(Box<RslcFile>, ChannelId),
+}
+
+impl RadarImage {
+    fn focused(name: &str) -> Result<Self> {
+        let product = Product::read(Path::new(name))?;
+        let d = &product.description;
+        let text = |key: &str| {
+            d.get(key)
+                .ok_or_else(|| format!("no {key} in the description of {name}"))
+        };
+        let doppler = text("doppler_centroid")?.split(' ').next();
+        let doppler = doppler.and_then(|v| v.parse().ok());
+        Ok(Self {
+            grid: RadarGrid {
+                first_time: d.parse("first_time")?,
+                line_interval: d.parse("line_interval")?,
+                lines: product.rows,
+                near_range: d.parse("near_range")?,
+                range_spacing: d.parse("range_spacing")?,
+                samples: product.columns,
+            },
+            epoch: text("epoch")?.parse()?,
+            side: match text("look_side")? {
+                "Left" => LookSide::Left,
+                "Right" => LookSide::Right,
+                other => return Err(invalid("look_side", other)),
+            },
+            source: RadarSource::Focused(
+                Box::new(product),
+                doppler.ok_or("no number in doppler_centroid")?,
+            ),
+        })
+    }
+
+    fn rslc(file: RslcFile, id: ChannelId) -> Result<Self> {
+        // Any epoch will do; this one makes the numbers small.
+        let epoch = file.epoch()?;
+        Ok(Self {
+            grid: file.grid(id.frequency, epoch)?,
+            epoch,
+            side: file.look_side()?,
+            source: RadarSource::Rslc(Box::new(file), id),
+        })
+    }
+
+    /// Looks for a target at `place`, in lines and samples, in the image.
+    fn find(&self, place: (f64, f64), reach: (usize, usize)) -> Result<Option<Sighting>> {
+        let part = |v: f64, reach: usize, len: usize| {
+            let (middle, half) = (v.round() as usize, TARGET_CHIP / 2 + reach);
+            middle.saturating_sub(half)..(middle + half + 1).min(len)
+        };
+        let lines = part(place.0, reach.0, self.grid.lines);
+        let samples = part(place.1, reach.1, self.grid.samples);
+        let expected = (place.0 - lines.start as f64, place.1 - samples.start as f64);
+        let columns = samples.len();
+        let (data, doppler) = match &self.source {
+            RadarSource::Focused(product, doppler) => {
+                let row = |l: usize| &product.image[l * product.columns..][samples.clone()];
+                (lines.flat_map(row).copied().collect(), *doppler)
+            }
+            RadarSource::Rslc(file, id) => {
+                let polarisation = format!("{}{}", id.tx, id.rx);
+                let (time, range) = (
+                    self.grid.time(place.0 as usize),
+                    self.grid.range(place.1 as usize),
+                );
+                let doppler = file.doppler(id.frequency, self.epoch)?.value(time, range);
+                let data = file.read(id.frequency, &polarisation, lines, samples)?;
+                (data, doppler)
+            }
+        };
+        let centre = doppler * self.grid.line_interval;
+        Ok(find(View::new(&data, columns), expected, reach, centre))
+    }
+}
+
+/// Position errors and responses of surveyed reflectors.
+pub fn reflectors(args: &[&str]) -> Result<()> {
+    let known = [
+        "--csv",
+        "--image",
+        "--rslc",
+        "--channel",
+        "--orbit",
+        "--search",
+    ];
+    let args = Arguments::new(args, &known, &[])?;
+    let csv = args.required("--csv")?.as_ref();
+    let (surveys, left_out) = ancillary::read(csv, parse_reflectors)?;
+    for line in left_out {
+        println!("left out, as the position is impossible: {line}");
+    }
+    let id = args.get("--channel").unwrap_or("A/HH");
+    let id = channel_id(id).ok_or_else(|| invalid("--channel", id))?;
+    let rslc = args.get("--rslc").map(|p| RslcFile::open(p.as_ref()));
+    let rslc = rslc.transpose()?;
+    let image = match args.get("--image") {
+        Some(name) => RadarImage::focused(name)?,
+        None => {
+            let file = rslc.clone().ok_or("--image or --rslc is required")?;
+            RadarImage::rslc(file, id)?
+        }
+    };
+    let epoch = image.epoch;
+    let orbit = match (args.get("--orbit").unwrap_or("rslc"), &rslc) {
+        ("rslc", Some(rslc)) => rslc.orbit(epoch)?,
+        ("rslc", None) => return Err("--orbit rslc needs --rslc".into()),
+        (path, _) => ancillary::read(path.as_ref(), |xml| ancillary::parse_orbit(xml, epoch))?,
+    };
+    let search = args.number("--search")?.unwrap_or(30.0);
+    if !(0.0..=1000.0).contains(&search) {
+        return Err(invalid("--search", &search.to_string()));
+    }
+
+    let grid = image.grid;
+    let middle = grid.time(grid.lines / 2);
+    let time = epoch.plus(middle);
+    let state = orbit.state(middle)?;
+    let radius = WGS84.semi_major * (1.0 - WGS84.flattening / 4.0);
+    let speed = state.velocity.norm() * radius / state.position.norm();
+    let metres = (speed * grid.line_interval, grid.range_spacing);
+    let reach = (
+        (search / metres.0).ceil() as usize,
+        (search / metres.1).ceil() as usize,
+    );
+    let present = in_service(&surveys, time);
+    println!(
+        "{} surveys; {} reflectors in service at {time}",
+        surveys.len(),
+        present.len()
+    );
+    let scene = locate_zero_doppler(
+        &orbit,
+        middle,
+        grid.range(grid.samples / 2),
+        image.side,
+        &ConstantHeight(0.0),
+    )?
+    .ok_or("the image is not on the ground")?;
+
+    let mut inside = Vec::new();
+    for reflector in &present {
+        let position = reflector.position(time);
+        // Those that the orbit does not pass, or on the other side, are not in view.
+        let Ok((t, range)) = Reflector::radar_coordinates(position, &orbit, middle) else {
+            continue;
+        };
+        let at = orbit.state(t)?;
+        let left = at.velocity.cross(-at.position).dot(position - at.position) > 0.0;
+        let line = (t - grid.first_time) / grid.line_interval;
+        let sample = (range - grid.near_range) / grid.range_spacing;
+        let within = |v: f64, n: usize| v >= 0.0 && v <= (n - 1) as f64;
+        if left == (image.side == LookSide::Left)
+            && within(line, grid.lines)
+            && within(sample, grid.samples)
+        {
+            inside.push((reflector, line, sample));
+        }
+    }
+    if inside.is_empty() {
+        let distance = |r: &Reflector| r.position(time).distance(scene);
+        let nearest = present
+            .iter()
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)));
+        println!("none of them is in the image");
+        if let Some(r) = nearest {
+            println!("the nearest, {}, is {:.0} km away", r.id, distance(r) / 1e3);
+        }
+        return Ok(());
+    }
+    println!(
+        "\nerrors are measured minus expected position, along the track on the ground and in\n\
+         slant range; tides and ionosphere are not allowed for\n"
+    );
+    println!(
+        "  {:>8} {:>10} {:>10} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>9} {:>4}",
+        "id",
+        "line",
+        "sample",
+        "along",
+        "range",
+        "-3 dB",
+        "-3 dB",
+        "PSLR",
+        "PSLR",
+        "contrast",
+        "use"
+    );
+    for (reflector, line, sample) in inside {
+        print!("  {:>8} {line:>10.2} {sample:>10.2}", reflector.id);
+        match image.find((line, sample), reach)? {
+            None => println!(" cannot be measured, for example at the edge"),
+            Some(s) => println!(
+                " {:>+8.3} {:>+8.3} {:>8.2} {:>8.2} {:>8.1} {:>8.1} {:>6.1} dB {:>4}",
+                s.offset.0 * metres.0,
+                s.offset.1 * metres.1,
+                s.response.along.width * metres.0,
+                s.response.range.width * metres.1,
+                s.response.along.pslr_db,
+                s.response.range.pslr_db,
+                s.contrast_db,
+                reflector.validity
+            ),
+        }
+    }
     Ok(())
 }
 
