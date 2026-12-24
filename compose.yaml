@@ -1,0 +1,15 @@
+services:
+  dev:
+    build: .
+    image: nisar-bp-dev
+    init: true
+    volumes:
+      - .:/workspace
+      # NISAR products are large; set NISAR_DATA_DIR to keep them elsewhere.
+      - ${NISAR_DATA_DIR:-./data}:/data
+      - cargo-registry:/usr/local/cargo/registry
+      - target:/target
+
+volumes:
+  cargo-registry:
+  target:
