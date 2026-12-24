@@ -19,9 +19,13 @@ pub mod geometry;
 pub mod grid;
 pub mod image;
 pub mod interp;
+#[cfg(feature = "hdf5")]
+pub mod l0b;
 pub mod math;
+pub mod orbit;
 pub mod params;
 pub mod rangecomp;
 pub mod raw_sim;
 pub mod scene;
 pub mod sim;
+pub mod utc;
