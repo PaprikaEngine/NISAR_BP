@@ -15,6 +15,14 @@ RUN apt-get update \
 
 RUN rustup component add clippy rustfmt
 
+# Claude Code. Containers are disposable, so update it by rebuilding the image.
+RUN curl -fsSL https://claude.ai/install.sh -o /tmp/install.sh \
+    && bash /tmp/install.sh \
+    && rm /tmp/install.sh
+ENV PATH=/root/.local/bin:$PATH \
+    CLAUDE_CONFIG_DIR=/claude \
+    DISABLE_AUTOUPDATER=1
+
 # Keep Linux build output apart from the host's ./target.
 ENV CARGO_TARGET_DIR=/target
 

@@ -9,7 +9,10 @@ services:
       - ${NISAR_DATA_DIR:-./data}:/data
       - cargo-registry:/usr/local/cargo/registry
       - target:/target
+      # Claude Code login and settings
+      - claude-config:/claude
 
 volumes:
   cargo-registry:
   target:
+  claude-config:
