@@ -4,22 +4,25 @@ Back-projection processing for NISAR, written in Rust with Vulkan (ash).
 
 ## Status
 
-Phase 1, a CPU reference in `f64`. There is no GPU processing yet.
-
 - Point-target simulator for range-compressed pulses, over a straight line above
   a plane or a circular orbit above a spherical Earth.
-- CPU back-projector.
+- CPU back-projector in `f64`, the reference.
+- Vulkan back-projector in `f32`, for any GPU (see below).
 - Impulse-response analysis: peak position, -3 dB width, PSLR and ISLR along
   both ground axes. `src/analysis.rs` defines them.
 
 ```sh
+cargo run -- devices                                    # list Vulkan devices
 cargo run -- simulate                                   # table against theory
 cargo run -- simulate --trajectory orbit --bandwidth 80 --window hamming
+cargo run -- simulate --backend vulkan                  # also compares with the CPU
+cargo run -- bench                                      # speed of GPU and CPU
 cargo run -- help                                       # all options
 cargo test -- --nocapture                               # tests, with measured values
 ```
 
-Run these inside the container (`docker compose run --rm dev ...`).
+Run these inside the container (`docker compose run --rm dev ...`) or natively, see
+[Running on a GPU](#running-on-a-gpu).
 
 The theoretical values assume an aperture no longer than the full one (the
 default). At 80 MHz and above, range migration lowers the along-track sidelobes
@@ -32,6 +35,93 @@ slightly below the theoretical values.
 - No per-pixel aperture selection: every pulse contributes to every pixel.
 - The output is not normalised.
 - Range-compressed input only.
+
+## Vulkan back-projector
+
+- `f32` cannot hold a slant range of 900 km to a fraction of a wavelength. The CPU
+  therefore computes range and phase at the centre of small tiles of pixels in
+  `f64`, and the shader only the differences from there. `src/bp_vulkan.rs` explains
+  this and derives the error bound (0.01 rad with the default tiles of about 130 m).
+  Measured against the CPU, on lavapipe: below 5e-4 rad and 5e-4 in relative
+  magnitude for all pixels brighter than -20 dB.
+- `--device <index|name>` selects the device. The default is the first discrete GPU,
+  else an integrated one, else the CPU implementation.
+- `--taps <n>` shortens the interpolation kernel. This is faster but less accurate;
+  the error at the band edge is printed (32 taps: 1.5e-4, 16: 6e-3, 8: 0.12).
+- `--precision f64` runs the shader in `f64` as a check, on devices that can.
+- Work is submitted in pieces of about 0.1 s, as Windows resets a GPU that is busy
+  for 2 s.
+
+The compiled shaders are checked in, so building needs no shader compiler. After
+editing `shaders/backproject.comp`, the build runs `glslc` (from `GLSLC`,
+`VULKAN_SDK` or the path). Refresh the checked-in files before committing:
+
+```sh
+NISAR_BP_UPDATE_SHADERS=1 cargo build
+```
+
+## Running on a GPU
+
+Only the container with lavapipe has been tested. **The instructions for macOS,
+Fedora and Windows are untested.**
+
+On any system, check in this order:
+
+```sh
+cargo run --release -- devices
+cargo run --release -- simulate --backend vulkan
+cargo test --release --test vulkan -- --nocapture
+cargo run --release -- bench --grid 2048 --pulses 4096
+```
+
+`simulate` should report phase differences well below 0.05 rad. For `bench`, choose
+a grid that takes at least a few seconds. `NISAR_BP_TEST_DEVICE=<index|name>`
+selects the device for the tests.
+
+### Container (CPU only)
+
+`docker compose run --rm dev`, then the commands above, with a smaller `bench`: the
+default takes some 10 s. This works on any host, but uses lavapipe, not the GPU.
+
+### macOS (untested)
+
+Docker on macOS has no access to the GPU, so run natively:
+
+```sh
+brew install rustup vulkan-loader molten-vk     # or the Vulkan SDK from LunarG
+rustup default stable
+```
+
+The program looks for the loader in `$VULKAN_SDK/lib`, `/opt/homebrew/lib` and
+`/usr/local/lib`. If it finds the loader but no driver, set `VK_DRIVER_FILES` to the
+path of `MoltenVK_icd.json`. Apple GPUs have no `f64`; that test is skipped.
+
+### Fedora with an NVIDIA GPU (untested)
+
+Install Rust (<https://rustup.rs>), the NVIDIA driver (e.g. from RPM Fusion; the RTX
+50 series needs the open kernel modules) and the loader:
+
+```sh
+sudo dnf install gcc vulkan-loader vulkan-tools
+vulkaninfo --summary                            # should list the GPU
+```
+
+Alternatively, in the container, with the
+[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)
+set up for Docker:
+
+```sh
+docker compose -f compose.yaml -f compose.nvidia.yaml run --rm dev cargo run
+```
+
+If only `llvmpipe` is listed, the driver did not get into the container; run natively.
+
+### Windows 11 (untested)
+
+Run natively, not in WSL. Install the NVIDIA driver, which includes the Vulkan
+loader, and Rust (<https://rustup.rs>) with the Visual Studio C++ build tools that its
+installer offers. No Vulkan SDK is needed. Use the commands above in PowerShell; set
+variables with `$env:NISAR_BP_TEST_DEVICE = "NVIDIA"`.
 
 ## Development environment
 
@@ -47,7 +137,7 @@ docker compose run --rm dev claude      # Claude Code
 - The repository is mounted at `/workspace`.
 - `./data` (git-ignored) is mounted at `/data`. To use another directory, set
   `NISAR_DATA_DIR` in `.env`.
-- Compile shaders with `glslc`. Enable the validation layers with
+- Enable the Vulkan validation layers with
   `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation`.
 - The container uses lavapipe, a CPU implementation of Vulkan. It is meant for
   checking correctness, not for measuring performance.

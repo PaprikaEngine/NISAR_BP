@@ -1,0 +1,19 @@
+# NVIDIA GPU inside the container. UNTESTED. Needs the NVIDIA driver and the
+# NVIDIA Container Toolkit on the host; use together with the default file:
+#
+#   docker compose -f compose.yaml -f compose.nvidia.yaml run --rm dev cargo run
+services:
+  dev:
+    environment:
+      # "graphics" is what brings in the Vulkan driver.
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility,graphics
+    # Lets the container use the mounted repository under SELinux (Fedora).
+    security_opt:
+      - label=disable
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

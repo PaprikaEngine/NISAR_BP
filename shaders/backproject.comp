@@ -1,0 +1,136 @@
+#version 450
+
+// Back-projection of a batch of pulses onto a block of pixels. One invocation
+// handles one pixel and sums over the pulses of the dispatch.
+//
+// Compiled twice, by build.rs: with 32-bit REAL for production and with 64-bit
+// REAL (-DUSE_F64) as a check. See src/bp_vulkan.rs for the precision scheme. No
+// expression here depends on exact evaluation order (no error-free
+// transformations), so compilers with fast-math, such as Metal's, are harmless.
+
+#ifdef USE_F64
+#define REAL double
+#define VEC2 dvec2
+#define VEC3 dvec3
+#else
+#define REAL float
+#define VEC2 vec2
+#define VEC3 vec3
+#endif
+
+layout(local_size_x_id = 0) in;
+// Kernel length, and kernel rows per sample interval.
+layout(constant_id = 1) const uint TAPS = 32;
+layout(constant_id = 2) const uint PHASES = 512;
+
+struct Pixel {
+    // Position relative to the centre of its tile, m.
+    REAL x, y, z;
+    uint tile;
+};
+
+// Geometry of one pulse as seen from one tile centre.
+struct TilePulse {
+    // Unit vector from the antenna to the tile centre.
+    REAL ux, uy, uz;
+    // 1 / R0, 1/m.
+    REAL inv_r0;
+    // Phase at R0, cycles, in [0, 1).
+    REAL cycles0;
+    // Range sample index at R0: fraction in [0, 1) and integer part.
+    REAL fraction0;
+    int index0;
+    int unused;
+};
+
+layout(std430, binding = 0) readonly buffer Echoes { vec2 echoes[]; };
+layout(std430, binding = 1) readonly buffer Pixels { Pixel pixels[]; };
+layout(std430, binding = 2) readonly buffer TilePulses { TilePulse tile_pulses[]; };
+// PHASES rows of TAPS (weight, difference to the next row).
+layout(std430, binding = 3) readonly buffer Kernel { vec2 kernel[]; };
+layout(std430, binding = 4) buffer Sums { VEC2 sums[]; };
+
+layout(push_constant) uniform Push {
+    REAL cycles_per_metre;  // 2 / wavelength
+    REAL samples_per_metre;
+    uint first_pixel;
+    uint n_pixels;
+    uint first_pulse;
+    uint n_pulses;
+    uint pulses_per_tile;   // stride of tile_pulses
+    uint samples_per_pulse; // stride of echoes
+    uint accumulate;        // 0: overwrite sums, 1: add to them
+    uint unused;
+} pc;
+
+// (cos, sin) of 2 pi c.
+VEC2 cis_cycles(REAL c) {
+#ifdef USE_F64
+    // GLSL has no double sin/cos. Reduce to an eighth of a cycle around the
+    // nearest quarter, then Taylor series; the remainder is below 1e-17.
+    double quarter = floor(4.0LF * c + 0.5LF);
+    double t = 6.283185307179586476925LF * (c - 0.25LF * quarter);
+    double u = t * t;
+    double s = 1.0LF;
+    double k = 1.0LF;
+    for (int i = 8; i >= 1; --i) {
+        double n = double(2 * i);
+        s = 1.0LF - u / (n * (n + 1.0LF)) * s;
+        k = 1.0LF - u / (n * (n - 1.0LF)) * k;
+    }
+    s *= t;
+    switch (int(quarter) & 3) {
+        case 0: return dvec2(k, s);
+        case 1: return dvec2(-s, k);
+        case 2: return dvec2(-k, -s);
+        default: return dvec2(s, -k);
+    }
+#else
+    // Vulkan guarantees sin and cos (to 2^-11) only within [-pi, pi].
+    float angle = 6.28318530717958648 * (c - floor(c + 0.5));
+    return vec2(cos(angle), sin(angle));
+#endif
+}
+
+void main() {
+    if (gl_GlobalInvocationID.x >= pc.n_pixels) {
+        return;
+    }
+    uint i = pc.first_pixel + gl_GlobalInvocationID.x;
+    Pixel pixel = pixels[i];
+    VEC3 delta = VEC3(pixel.x, pixel.y, pixel.z);
+    REAL delta2 = dot(delta, delta);
+    uint row = pixel.tile * pc.pulses_per_tile;
+
+    VEC2 sum = VEC2(0.0);
+    for (uint n = pc.first_pulse; n < pc.first_pulse + pc.n_pulses; ++n) {
+        TilePulse t = tile_pulses[row + n];
+
+        // dr = |R0 u + delta| - R0. With x = (R^2 - R0^2) / R0 this is
+        // x / (1 + R / R0), which has no cancellation.
+        REAL x = REAL(2.0) * dot(VEC3(t.ux, t.uy, t.uz), delta) + delta2 * t.inv_r0;
+        REAL dr = x / (REAL(1.0) + sqrt(REAL(1.0) + x * t.inv_r0));
+
+        REAL position = t.fraction0 + dr * pc.samples_per_metre;
+        REAL whole = floor(position);
+        int first = t.index0 + int(whole) - int(TAPS / 2 - 1);
+        // Same rule as on the CPU: the kernel has to lie within the samples.
+        if (first < 0 || first + int(TAPS) > int(pc.samples_per_pulse)) {
+            continue;
+        }
+        REAL phase = (position - whole) * REAL(PHASES);
+        uint kernel_row = min(uint(phase), PHASES - 1);
+        REAL blend = phase - REAL(kernel_row);
+        uint k0 = kernel_row * TAPS;
+        uint e0 = n * pc.samples_per_pulse + uint(first);
+        VEC2 echo = VEC2(0.0);
+        for (uint k = 0; k < TAPS; ++k) {
+            vec2 w = kernel[k0 + k];
+            echo += (REAL(w.x) + blend * REAL(w.y)) * VEC2(echoes[e0 + k]);
+        }
+
+        VEC2 c = cis_cycles(t.cycles0 + fract(dr * pc.cycles_per_metre));
+        sum += VEC2(echo.x * c.x - echo.y * c.y, echo.x * c.y + echo.y * c.x);
+    }
+    sums[i] = pc.accumulate != 0 ? sums[i] + sum : sum;
+}

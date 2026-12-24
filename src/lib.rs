@@ -1,8 +1,8 @@
 //! Time-domain back-projection for NISAR L-band SAR data.
 //!
-//! This crate currently holds the *reference* implementation: a point-target
-//! simulator ([`sim`]) and a CPU back-projector ([`bp_cpu`]), both computing
-//! geometry and phase in `f64`. Later (GPU, `f32`) stages are checked against it.
+//! The *reference* implementation is a point-target simulator ([`sim`]) and a CPU
+//! back-projector ([`bp_cpu`]), both computing geometry and phase in `f64`. The
+//! Vulkan back-projector ([`bp_vulkan`]) computes in `f32` and is checked against it.
 //!
 //! # Conventions
 //!
@@ -14,6 +14,7 @@
 
 pub mod analysis;
 pub mod bp_cpu;
+pub mod bp_vulkan;
 pub mod data;
 pub mod geometry;
 pub mod grid;
@@ -23,3 +24,5 @@ pub mod math;
 pub mod params;
 pub mod scene;
 pub mod sim;
+pub mod tiling;
+pub mod vulkan;

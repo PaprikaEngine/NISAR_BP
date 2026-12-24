@@ -53,6 +53,39 @@ impl SincInterpolator {
         self.taps
     }
 
+    /// Kernel table with `rows` rows per sample interval instead of the internal one:
+    /// `rows + 1` rows of [`Self::taps`] weights, for fractional offsets 0 to 1.
+    ///
+    /// # Panics
+    /// If `rows` does not divide 2048.
+    pub fn table(&self, rows: usize) -> Vec<f64> {
+        assert!(rows > 0 && PHASES.is_multiple_of(rows));
+        self.weights
+            .chunks(self.taps)
+            .step_by(PHASES / rows)
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    /// Largest error for a tone of unit amplitude at the band edge of a signal
+    /// oversampled by `oversampling`.
+    pub fn band_edge_error(&self, oversampling: f64) -> f64 {
+        let omega = std::f64::consts::PI / oversampling;
+        let samples: Vec<Complex32> = (0..2 * self.taps + 40)
+            .map(|i| {
+                let v = Complex64::cis(omega * i as f64);
+                Complex32::new(v.re as f32, v.im as f32)
+            })
+            .collect();
+        (0..1000)
+            .map(|i| self.taps as f64 + f64::from(i) * 0.0317)
+            .filter_map(|x| {
+                Some((self.interpolate(&samples, x)? - Complex64::cis(omega * x)).norm())
+            })
+            .fold(0.0, f64::max)
+    }
+
     /// Value of `samples` at the fractional index `x`, or `None` if the kernel
     /// does not lie entirely within the samples.
     pub fn interpolate(&self, samples: &[Complex32], x: f64) -> Option<Complex64> {
@@ -84,28 +117,13 @@ impl SincInterpolator {
 mod tests {
     use super::*;
 
-    /// Largest error over a tone at the band edge of a 1.2x oversampled signal.
-    fn band_edge_error(interp: &SincInterpolator) -> f64 {
-        let omega = std::f64::consts::PI / 1.2;
-        let samples: Vec<Complex32> = (0..128)
-            .map(|i| {
-                let v = Complex64::cis(omega * i as f64);
-                Complex32::new(v.re as f32, v.im as f32)
-            })
-            .collect();
-        (0..1000)
-            .map(|i| 40.0 + i as f64 * 0.0317)
-            .map(|x| (interp.interpolate(&samples, x).unwrap() - Complex64::cis(omega * x)).norm())
-            .fold(0.0, f64::max)
-    }
-
     #[test]
     fn default_kernel_is_accurate_up_to_the_band_edge() {
-        let error = band_edge_error(&SincInterpolator::default());
+        let error = SincInterpolator::default().band_edge_error(1.2);
         println!("band-edge error, 32 taps: {error:.2e}");
         println!(
             "band-edge error, 8 taps: {:.2e}",
-            band_edge_error(&SincInterpolator::new(8, 2.5))
+            SincInterpolator::new(8, 2.5).band_edge_error(1.2)
         );
         assert!(error < 2e-4, "{error}");
     }

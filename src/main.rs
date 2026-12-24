@@ -1,30 +1,46 @@
-//! Command-line front end: list Vulkan devices, or analyse a simulated target.
+//! Command-line front end: list Vulkan devices, analyse a simulated target, or
+//! measure the speed of a back-projector.
 
-use std::{error::Error, process::ExitCode};
+use std::{error::Error, process::ExitCode, time::Instant};
 
-use ash::{Entry, khr, vk};
 use nisar_bp::{
     analysis::{
-        AxisResponse, CutSpec, IdealResponse, ImpulseResponse, ResolutionCells,
-        measure_point_target,
+        AxisResponse, CutSpec, IdealResponse, ImageDifference, ImpulseResponse, ResolutionCells,
+        measure_point_target_with,
     },
+    bp_cpu,
+    bp_vulkan::{Precision, VulkanBackprojector, VulkanConfig},
     data::RangeAxis,
     geometry::Vec3,
+    grid::GroundGrid,
     interp::SincInterpolator,
     params::RadarParams,
     scene::Scene,
     sim::{PointTarget, RangeWindow, SimConfig, simulate},
+    vulkan::{DeviceSelector, list_devices},
 };
 
 const USAGE: &str = "\
 usage: nisar-bp [devices]
        nisar-bp simulate [options]
+       nisar-bp bench [options]
 
-simulate options:
+common options:
   --trajectory line|orbit     platform path (default: line)
   --bandwidth <MHz>           range bandwidth (default: 20)
   --window rect|hamming|hann  range spectrum weighting (default: rect)
-  --pulses <n>                pulses (default: full aperture, at least 100)";
+  --pulses <n>                pulses (default: full aperture, at least 100;
+                              bench: 1024)
+  --taps <n>                  interpolation kernel length, 4 to 64, even
+                              (default: 32; fewer are faster but less accurate)
+  --backend cpu|vulkan        (default: cpu; bench: vulkan)
+  --device <index|name>       Vulkan device, by number in the device list or part
+                              of the name (default: discrete, integrated, CPU)
+  --precision f32|f64         of the Vulkan shader (default: f32; f64 is a check)
+
+bench options:
+  --grid <n>                  n x n pixels (default: 512)
+  --spacing <m>               pixel spacing (default: 5)";
 
 fn main() -> ExitCode {
     match run() {
@@ -42,6 +58,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     match args.as_slice() {
         [] | ["devices"] => devices(),
         ["simulate", options @ ..] => run_simulation(options),
+        ["bench", options @ ..] => run_benchmark(options),
         ["help" | "--help" | "-h"] => {
             println!("{USAGE}");
             Ok(())
@@ -55,15 +72,26 @@ struct Options {
     bandwidth: f64,
     window: (&'static str, RangeWindow),
     pulses: Option<usize>,
+    interpolator: SincInterpolator,
+    vulkan: bool,
+    config: VulkanConfig,
+    grid: usize,
+    spacing: f64,
 }
 
-fn parse(mut args: &[&str]) -> Result<Options, String> {
+fn parse(mut args: &[&str], bench: bool) -> Result<Options, String> {
     let mut options = Options {
         orbit: false,
         bandwidth: 20e6,
         window: ("rect", RangeWindow::Rectangular),
-        pulses: None,
+        pulses: bench.then_some(1024),
+        interpolator: SincInterpolator::default(),
+        vulkan: bench,
+        config: VulkanConfig::default(),
+        grid: 512,
+        spacing: 5.0,
     };
+    let mut vulkan_option = None;
     while let [name, rest @ ..] = args {
         let [value, rest @ ..] = rest else {
             return Err(format!("{name} needs a value"));
@@ -100,16 +128,87 @@ fn parse(mut args: &[&str]) -> Result<Options, String> {
                 }
                 options.pulses = Some(n);
             }
+            "--taps" => {
+                let n: usize = value.parse().map_err(|_| invalid())?;
+                if !(4..=64).contains(&n) || !n.is_multiple_of(2) {
+                    return Err(format!("{}: expected an even number, 4 to 64", invalid()));
+                }
+                // The default kernel's ratio of window parameter to length.
+                options.interpolator = SincInterpolator::new(n, n as f64 / 4.0);
+            }
+            "--backend" => {
+                options.vulkan = match *value {
+                    "cpu" => false,
+                    "vulkan" => true,
+                    _ => return Err(invalid()),
+                }
+            }
+            "--device" => {
+                vulkan_option = Some(*name);
+                options.config.device = match value.parse::<DeviceSelector>() {
+                    Ok(device) => device,
+                    Err(never) => match never {},
+                }
+            }
+            "--precision" => {
+                vulkan_option = Some(*name);
+                options.config.precision = match *value {
+                    "f32" => Precision::F32,
+                    "f64" => Precision::F64,
+                    _ => return Err(invalid()),
+                }
+            }
+            "--grid" if bench => {
+                options.grid = value.parse().map_err(|_| invalid())?;
+                if !(1..=32_768).contains(&options.grid) {
+                    return Err(format!("{}: expected 1 to 32768", invalid()));
+                }
+            }
+            "--spacing" if bench => {
+                options.spacing = value.parse().map_err(|_| invalid())?;
+                if !(0.01..=100.0).contains(&options.spacing) {
+                    return Err(format!("{}: expected 0.01 to 100 m", invalid()));
+                }
+            }
             _ => return Err(format!("unknown option {name}")),
         }
         args = rest;
     }
+    if let (Some(name), false) = (vulkan_option, options.vulkan) {
+        return Err(format!("{name} needs --backend vulkan"));
+    }
     Ok(options)
+}
+
+/// Creates the back-projector if one is wanted, and says which.
+fn vulkan_backend(options: &Options) -> Result<Option<VulkanBackprojector>, Box<dyn Error>> {
+    if !options.vulkan {
+        return Ok(None);
+    }
+    let vulkan = VulkanBackprojector::new(options.config.clone())?;
+    println!(
+        "device: {}\nshader precision: {:?}",
+        vulkan.device_info(),
+        options.config.precision
+    );
+    Ok(Some(vulkan))
+}
+
+fn print_kernel(options: &Options, params: &RadarParams) {
+    println!(
+        "interpolation: {} taps, error at the band edge {:.1e}",
+        options.interpolator.taps(),
+        options
+            .interpolator
+            .band_edge_error(params.range_oversampling)
+    );
 }
 
 /// Simulates a unit target at the scene centre and prints its impulse response.
 fn run_simulation(args: &[&str]) -> Result<(), Box<dyn Error>> {
-    let options = parse(args).map_err(|e| format!("{e}\n{USAGE}"))?;
+    let options = parse(args, false).map_err(|e| format!("{e}\n{USAGE}"))?;
+    let vulkan = vulkan_backend(&options)?;
+    let interpolator = &options.interpolator;
     let params = RadarParams {
         range_bandwidth: options.bandwidth,
         ..RadarParams::default()
@@ -143,7 +242,7 @@ fn run_simulation(args: &[&str]) -> Result<(), Box<dyn Error>> {
         positions,
         &cut_ends,
         params.range_spacing(),
-        SincInterpolator::default().taps() + 16,
+        interpolator.taps() + 16,
     );
     let config = SimConfig {
         window,
@@ -151,7 +250,19 @@ fn run_simulation(args: &[&str]) -> Result<(), Box<dyn Error>> {
     };
     let target = PointTarget::unit(scene.ground.point(0.0, 0.0));
     let data = simulate(&scene.trajectory, &[target], axis, &config);
-    let measured = measure_point_target(&data, positions, &scene.ground, (0.0, 0.0), along, cross)?;
+    let cpu = |pixels: &[Vec3]| bp_cpu::backproject(&data, positions, pixels, interpolator);
+    let measured = measure_point_target_with(
+        |pixels| -> Result<_, Box<dyn Error>> {
+            Ok(match &vulkan {
+                Some(vulkan) => vulkan.backproject(&data, positions, pixels, interpolator)?,
+                None => cpu(pixels),
+            })
+        },
+        &scene.ground,
+        (0.0, 0.0),
+        along,
+        cross,
+    )?;
 
     println!(
         "{}, {} MHz, {window_name} window, {} pulses, incidence {:.2} deg",
@@ -192,46 +303,156 @@ fn run_simulation(args: &[&str]) -> Result<(), Box<dyn Error>> {
             cross: theory(range, cells.cross),
         }
     );
+    if options.vulkan || interpolator.taps() != SincInterpolator::default().taps() {
+        print_kernel(&options, &params);
+    }
+    if let Some(vulkan) = &vulkan {
+        println!("\nVulkan minus CPU (f64), relative to the CPU");
+        let cuts = [
+            (
+                "along",
+                along
+                    .offsets()
+                    .map(|a| {
+                        scene
+                            .ground
+                            .point(measured.along.peak + a, measured.cross.peak)
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                "cross",
+                cross
+                    .offsets()
+                    .map(|c| {
+                        scene
+                            .ground
+                            .point(measured.along.peak, measured.cross.peak + c)
+                    })
+                    .collect(),
+            ),
+        ];
+        for (name, pixels) in cuts {
+            let image = vulkan.backproject(&data, positions, &pixels, interpolator)?;
+            let difference = ImageDifference::new(&image, &cpu(&pixels));
+            println!("{name:<6} {difference}");
+        }
+    }
+    Ok(())
+}
+
+/// Times the back-projection of a simulated target onto a grid.
+fn run_benchmark(args: &[&str]) -> Result<(), Box<dyn Error>> {
+    /// The CPU gets a part of the pixels, for about this many pixels times pulses.
+    const CPU_WORK: usize = 200_000_000;
+
+    let options = parse(args, true).map_err(|e| format!("{e}\n{USAGE}"))?;
+    let vulkan = vulkan_backend(&options)?;
+    let interpolator = &options.interpolator;
+    let params = RadarParams {
+        range_bandwidth: options.bandwidth,
+        ..RadarParams::default()
+    };
+    let scene = if options.orbit {
+        Scene::circular_orbit(&params, options.pulses)
+    } else {
+        Scene::straight_line(&params, options.pulses)
+    };
+    let positions = scene.trajectory.positions();
+    let n = options.grid;
+    let grid = GroundGrid {
+        patch: scene.ground,
+        centre: (0.0, 0.0),
+        n_along: n,
+        n_cross: n,
+        along_spacing: options.spacing,
+        cross_spacing: options.spacing,
+    };
+    // The nearest and farthest points of the grid are on its border or at closest
+    // approach; a few samples of margin make up for the coarse sampling.
+    let half = grid.along_start().abs();
+    let border: Vec<Vec3> = (-4..=4)
+        .flat_map(|i| (-4..=4).map(move |j| (f64::from(i) / 4.0, f64::from(j) / 4.0)))
+        .map(|(a, c)| scene.ground.point(a * half, c * half))
+        .collect();
+    let axis = RangeAxis::covering(
+        positions,
+        &border,
+        params.range_spacing(),
+        interpolator.taps() + 16,
+    );
+    let config = SimConfig {
+        window: options.window.1,
+        ..SimConfig::new(&params)
+    };
+    let target = PointTarget::unit(scene.ground.point(0.0, 0.0));
+    let data = simulate(&scene.trajectory, &[target], axis, &config);
+    let pixels = grid.pixels();
+    println!(
+        "{n} x {n} pixels at {} m, {} pulses of {} samples",
+        options.spacing,
+        data.n_pulses(),
+        axis.len
+    );
+    print_kernel(&options, &params);
+
+    let throughput = |pixels: usize, seconds: f64| {
+        let work = pixels as f64 * data.n_pulses() as f64;
+        format!("{:.3e} pixel pulses/s", work / seconds)
+    };
+    let gpu_image = match &vulkan {
+        None => None,
+        Some(vulkan) => {
+            // The first run compiles the shader and finds the dispatch size.
+            vulkan.backproject(&data, positions, &pixels, interpolator)?;
+            let start = Instant::now();
+            let (image, stats) =
+                vulkan.backproject_with_stats(&data, positions, &pixels, interpolator)?;
+            let elapsed = start.elapsed().as_secs_f64();
+            println!(
+                "Vulkan: {}, {elapsed:.3} s ({:.3} s in dispatches: {})",
+                throughput(pixels.len(), elapsed),
+                stats.dispatch_time.as_secs_f64(),
+                throughput(pixels.len(), stats.dispatch_time.as_secs_f64()),
+            );
+            println!(
+                "        {} tiles, {} pixel chunks x {} pulse batches, {} dispatches of up to {:.0} ms",
+                stats.tiles,
+                stats.pixel_chunks,
+                stats.pulse_batches,
+                stats.dispatches,
+                1e3 * stats.longest_dispatch.as_secs_f64(),
+            );
+            if elapsed < 1.0 {
+                println!("        this was short; use a larger --grid or more --pulses");
+            }
+            Some(image)
+        }
+    };
+
+    // Rows around the target.
+    let rows = (CPU_WORK / (n * data.n_pulses())).clamp(1, n);
+    let first = (n / 2).saturating_sub(rows / 2).min(n - rows) * n;
+    let part = first..first + rows * n;
+    let start = Instant::now();
+    let reference = bp_cpu::backproject(&data, positions, &pixels[part.clone()], interpolator);
+    let elapsed = start.elapsed().as_secs_f64();
+    println!(
+        "CPU:    {}, {elapsed:.3} s for {rows} of {n} rows, f64, {} threads",
+        throughput(reference.len(), elapsed),
+        rayon::current_num_threads(),
+    );
+    if let Some(image) = gpu_image {
+        let difference = ImageDifference::new(&image[part], &reference);
+        println!("Vulkan minus CPU, {difference}");
+    }
     Ok(())
 }
 
 /// Lists the available Vulkan devices.
 fn devices() -> Result<(), Box<dyn Error>> {
-    let entry = unsafe { Entry::load()? };
-    let app_info = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
-
-    // MoltenVK is only enumerated when portability drivers are requested.
-    let available = unsafe { entry.enumerate_instance_extension_properties(None)? };
-    let portability = khr::portability_enumeration::NAME;
-    let mut extensions = Vec::new();
-    let mut flags = vk::InstanceCreateFlags::empty();
-    if available
-        .iter()
-        .any(|e| e.extension_name_as_c_str() == Ok(portability))
-    {
-        extensions.push(portability.as_ptr());
-        flags |= vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR;
+    for (i, device) in list_devices()?.iter().enumerate() {
+        println!("{i}: {device}");
     }
-
-    let create_info = vk::InstanceCreateInfo::default()
-        .application_info(&app_info)
-        .enabled_extension_names(&extensions)
-        .flags(flags);
-    let instance = unsafe { entry.create_instance(&create_info, None)? };
-
-    for device in unsafe { instance.enumerate_physical_devices()? } {
-        let props = unsafe { instance.get_physical_device_properties(device) };
-        let features = unsafe { instance.get_physical_device_features(device) };
-        println!(
-            "{} ({:?}), Vulkan {}.{}, shaderFloat64={}",
-            props.device_name_as_c_str()?.to_string_lossy(),
-            props.device_type,
-            vk::api_version_major(props.api_version),
-            vk::api_version_minor(props.api_version),
-            features.shader_float64 == vk::TRUE,
-        );
-    }
-
-    unsafe { instance.destroy_instance(None) };
     Ok(())
 }

@@ -21,6 +21,8 @@
 
 use std::{error::Error, fmt};
 
+use num_complex::Complex64;
+
 use crate::{
     bp_cpu::backproject,
     data::RangeCompressedData,
@@ -303,7 +305,7 @@ impl CutSpec {
     }
 
     /// Offsets of the pixels from the centre, m.
-    fn offsets(self) -> impl Iterator<Item = f64> {
+    pub fn offsets(self) -> impl Iterator<Item = f64> {
         let n = (self.half_length / self.spacing).ceil() as i64;
         (-n..=n).map(move |i| i as f64 * self.spacing)
     }
@@ -332,16 +334,32 @@ pub fn measure_point_target(
     cross: CutSpec,
 ) -> Result<ImpulseResponse, AnalysisError> {
     let interpolator = SincInterpolator::default();
+    measure_point_target_with(
+        |pixels| Ok(backproject(data, positions, pixels, &interpolator)),
+        patch,
+        nominal,
+        along,
+        cross,
+    )
+}
+
+/// [`measure_point_target`] with any back-projector: `focus` returns the image at
+/// the pixels it is given.
+pub fn measure_point_target_with<E: From<AnalysisError>>(
+    focus: impl Fn(&[Vec3]) -> Result<Vec<Complex64>, E>,
+    patch: &GroundPatch,
+    nominal: (f64, f64),
+    along: CutSpec,
+    cross: CutSpec,
+) -> Result<ImpulseResponse, E> {
     let cut = |spec: CutSpec, centre: f64, point: &dyn Fn(f64) -> Vec3| {
         let pixels: Vec<Vec3> = spec.offsets().map(|d| point(centre + d)).collect();
-        let magnitude: Vec<f64> = backproject(data, positions, &pixels, &interpolator)
-            .iter()
-            .map(|v| v.norm())
-            .collect();
+        let magnitude: Vec<f64> = focus(&pixels)?.iter().map(|v| v.norm()).collect();
         let start = centre + spec.offsets().next().expect("cut has pixels");
-        measure_profile(&magnitude, spec.spacing).map(|r| AxisResponse {
-            peak: start + r.peak,
-            ..r
+        let response = measure_profile(&magnitude, spec.spacing)?;
+        Ok::<_, E>(AxisResponse {
+            peak: start + response.peak,
+            ..response
         })
     };
     let (mut a, mut c) = nominal;
@@ -350,7 +368,7 @@ pub fn measure_point_target(
         a = along_response.peak;
         let cross_response = cut(cross, c, &|x| patch.point(a, x))?;
         c = cross_response.peak;
-        Ok(ImpulseResponse {
+        Ok::<_, E>(ImpulseResponse {
             along: along_response,
             cross: cross_response,
         })
@@ -358,6 +376,75 @@ pub fn measure_point_target(
     // The first pass centres the cuts, the second measures.
     pass()?;
     pass()
+}
+
+/// Difference between an image and a reference with the same pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImageDifference {
+    /// Phase difference at the peak of the reference, rad.
+    pub peak_phase: f64,
+    /// Relative magnitude difference at the peak of the reference.
+    pub peak_magnitude: f64,
+    /// Largest absolute phase difference over the bright pixels, rad.
+    pub max_phase: f64,
+    /// Largest absolute relative magnitude difference over the bright pixels.
+    pub max_magnitude: f64,
+    /// Largest complex difference over all pixels, relative to the peak.
+    pub max_error: f64,
+    /// Number of bright pixels.
+    pub bright: usize,
+}
+
+impl ImageDifference {
+    /// Amplitude relative to the peak from which a pixel counts as bright: -20 dB.
+    /// This takes in the main lobe but for the surroundings of its nulls, where
+    /// phase means nothing, and the first sidelobes.
+    pub const BRIGHT: f64 = 0.1;
+
+    /// # Panics
+    /// If the lengths differ or there are no pixels.
+    pub fn new(image: &[Complex64], reference: &[Complex64]) -> Self {
+        assert_eq!(image.len(), reference.len());
+        let peak = (0..reference.len())
+            .max_by(|&a, &b| reference[a].norm().total_cmp(&reference[b].norm()))
+            .expect("image is empty");
+        let top = reference[peak].norm();
+        let phase = |i: usize| (image[i] * reference[i].conj()).arg();
+        let magnitude = |i: usize| image[i].norm() / reference[i].norm() - 1.0;
+        // Unlike `f64::max`, this does not lose NaNs.
+        let max = |a: f64, b: f64| if b <= a { a } else { b };
+        let bright: Vec<usize> = (0..reference.len())
+            .filter(|&i| reference[i].norm() >= Self::BRIGHT * top)
+            .collect();
+        Self {
+            peak_phase: phase(peak),
+            peak_magnitude: magnitude(peak),
+            max_phase: bright.iter().map(|&i| phase(i).abs()).fold(0.0, max),
+            max_magnitude: bright.iter().map(|&i| magnitude(i).abs()).fold(0.0, max),
+            max_error: image
+                .iter()
+                .zip(reference)
+                .map(|(a, b)| (a - b).norm() / top)
+                .fold(0.0, max),
+            bright: bright.len(),
+        }
+    }
+}
+
+impl fmt::Display for ImageDifference {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "peak: phase {:+.1e} rad, magnitude {:+.1e}; {} pixels above -20 dB: phase \
+             {:.1e} rad, magnitude {:.1e}; all: {:.1e} of peak",
+            self.peak_phase,
+            self.peak_magnitude,
+            self.bright,
+            self.max_phase,
+            self.max_magnitude,
+            self.max_error,
+        )
+    }
 }
 
 #[cfg(test)]
