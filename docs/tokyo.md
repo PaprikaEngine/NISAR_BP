@@ -247,7 +247,8 @@ The scripts of the measurements are in `analysis/` there.
 - **The phase**, against anything but ourselves. There is no RSLC of this pass here.
 - Absolute position to better than some metres, and radiometry. No corner reflectors are in the scene.
 - That -57.125 m is right at 40 MHz. The official browse image agrees, which shows only that the
-  official product used the same value.
+  official product used the same value. Reflectors on another pass agree with it to some 0.6 m, and
+  show a difference between A and B of 3.8 m instead of 7.3 m: [reflectors.md](reflectors.md).
 - The 7.3 m between A and B, and the 0.24 m between HH and HV.
 - The cause of the difference between the halves of the beam.
 - Rows of blobs with fringes, at nearly constant range over water and land, best seen on the river

@@ -384,8 +384,8 @@ Unexplained:
 
 Not verified:
 
-- **Absolute position and radiometry**, and point responses on corner reflectors. All
-  calibration values are taken over from NISAR.
+- **Absolute position and radiometry** of this scene. All calibration values are taken over
+  from NISAR. [reflectors.md](reflectors.md) has corner reflectors in another one.
 - VV and VH, which this acquisition does not have.
 - Changes of the pulse mode within an aperture; right-looking or descending passes; a bandwidth of
   80 MHz. [tokyo.md](tokyo.md) covers 40 MHz and moves of the receive window, without an RSLC.

@@ -111,6 +111,10 @@ fn run() -> Result<(), Box<dyn Error>> {
         #[cfg(feature = "hdf5")]
         ["compare", options @ ..] => real::compare(options),
         #[cfg(feature = "hdf5")]
+        ["reflectors", options @ ..] if options.contains(&"--input") => {
+            real::reflectors_in_echoes(options)
+        }
+        #[cfg(feature = "hdf5")]
         ["reflectors", options @ ..] => real::reflectors(options),
         #[cfg(not(feature = "hdf5"))]
         ["focus" | "compare" | "reflectors", ..] => {

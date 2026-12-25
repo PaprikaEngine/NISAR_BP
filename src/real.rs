@@ -27,7 +27,7 @@ use nisar_bp::{
     },
     geolocation::{Attitude, ConstantHeight, LookSide, locate_zero_doppler},
     geometry::{SPEED_OF_LIGHT, Timing},
-    l0b::{ChannelId, L0bFile},
+    l0b::{Channel, ChannelId, L0bFile},
     orbit::{Orbit, WGS84},
     pointing::Geometry,
     product::{Description, Product, ProductWriter},
@@ -36,6 +36,7 @@ use nisar_bp::{
     rfi::{Cleaning, ToneRank},
     rslc::{DopplerTable, RadarGrid, RslcFile},
     sim::RangeWindow,
+    survey::{Options, survey},
     utc::UtcTime,
     vulkan::DeviceSelector,
 };
@@ -110,6 +111,14 @@ compare options (needs the feature hdf5):
 
 reflectors options (surveyed corner reflectors; needs the feature hdf5):
   --csv <file>                NISAR CORNER_REFLECTORS file; required
+  --input <file>              L0B product: predict which reflectors it shows, focus a
+                              patch around each, and measure these. Takes all options of
+                              focus, except those for the grid, blocks and --resume, and
+      --output <name>         writes <name>.csv and <name>.txt
+      --search <m>            distance from the expected place (default: 30)
+      --min-rcs <dB m2>       leave out weaker ones (default: 20)
+      --breakdown             takes no value; also with each correction left out
+                              Without --input, measures them in an image:
   --image <name>              output of focus --radar-grid to look for them in ...
   --rslc <file>               ... or an RSLC product, with --channel (default: A/HH)
   --orbit rslc|<xml>          orbit to place them with (default: rslc)
@@ -299,7 +308,25 @@ pub fn focus(args: &[&str]) -> Result<()> {
         ],
         &["--equalise", "--resume", "--profile"],
     )?;
-    let output = PathBuf::from(args.required("--output")?);
+    focus_grid(&args)
+}
+
+/// A channel of an L0B product and how to focus it, as the options of `focus` say.
+struct Setup<'a> {
+    id: ChannelId,
+    channel: Channel,
+    side: LookSide,
+    orbit: Orbit,
+    terrain: Terrain,
+    settings: Settings,
+    rslc: Option<RslcFile>,
+    orbit_source: &'a str,
+    attitude_source: &'a str,
+    doppler_source: &'a str,
+}
+
+/// Follows the options that do not concern the grid, the blocks or the backend.
+fn setup<'a>(args: &Arguments<'a>) -> Result<Setup<'a>> {
     let input = Path::new(args.required("--input")?);
     let file = L0bFile::open(input)?;
     let id = args.get("--channel").unwrap_or("A/HH");
@@ -455,17 +482,6 @@ pub fn focus(args: &[&str]) -> Result<()> {
             .parse()
             .map_err(|e| format!("invalid value for --interpolation: {e}"))?;
     }
-    let least = args.number("--min-coverage")?.unwrap_or(0.0);
-    let block: usize = args.parse("--block")?.unwrap_or(512);
-    if block == 0 {
-        return Err(invalid("--block", "0"));
-    }
-    let memory = args.number("--memory")?.unwrap_or(2.0);
-    if !(0.0..=1024.0).contains(&memory) {
-        return Err(invalid("--memory", &memory.to_string()));
-    }
-    let memory = (memory * f64::from(1 << 30)) as usize;
-
     let rfi = switch("--rfi", false)?;
     let tone = switch("--caltone", rfi)?;
     if rfi || tone {
@@ -489,6 +505,51 @@ pub fn focus(args: &[&str]) -> Result<()> {
     if settings.pattern.is_some() {
         settings.calibration = calibration;
     }
+    Ok(Setup {
+        id,
+        channel,
+        side,
+        orbit,
+        terrain,
+        settings,
+        rslc,
+        orbit_source,
+        attitude_source,
+        doppler_source,
+    })
+}
+
+fn focus_grid(args: &Arguments) -> Result<()> {
+    let output = PathBuf::from(args.required("--output")?);
+    let input = Path::new(args.required("--input")?);
+    let least = args.number("--min-coverage")?.unwrap_or(0.0);
+    let block: usize = args.parse("--block")?.unwrap_or(512);
+    if block == 0 {
+        return Err(invalid("--block", "0"));
+    }
+    let memory = args.number("--memory")?.unwrap_or(2.0);
+    if !(0.0..=1024.0).contains(&memory) {
+        return Err(invalid("--memory", &memory.to_string()));
+    }
+    let memory = (memory * f64::from(1 << 30)) as usize;
+
+    let Setup {
+        id,
+        channel,
+        side,
+        orbit,
+        terrain,
+        settings,
+        rslc,
+        orbit_source,
+        attitude_source,
+        doppler_source,
+    } = setup(args)?;
+    let epoch = channel.epoch();
+    let needs_rslc = |what: &str| format!("{what} needs --rslc");
+    let (rfi, tone) = (settings.cleaning.as_ref()).map_or((false, false), |c| {
+        (c.interference.is_some(), c.tone.is_some())
+    });
 
     let mut description = Description::default();
     // The deramping of the RSLC, as wavelength, for radar grids.
@@ -547,34 +608,7 @@ pub fn focus(args: &[&str]) -> Result<()> {
         return Err(format!("{rows} x {columns} pixels are more than {MOST_PIXELS}").into());
     }
 
-    let backend = match args.get("--backend") {
-        None | Some("cpu") => {
-            for name in ["--device", "--workgroup"] {
-                if args.get(name).is_some() {
-                    return Err(format!("{name} needs --backend vulkan").into());
-                }
-            }
-            Backend::Cpu
-        }
-        Some("vulkan") => {
-            let device =
-                args.get("--device").map_or(DeviceSelector::Best, |d| {
-                    match d.parse::<DeviceSelector>() {
-                        Ok(device) => device,
-                        Err(never) => match never {},
-                    }
-                });
-            let workgroup_size = args.parse("--workgroup")?.unwrap_or(DEFAULT_WORKGROUP_SIZE);
-            let vulkan = VulkanBackprojector::new(VulkanConfig {
-                device,
-                workgroup_size,
-                ..VulkanConfig::default()
-            })?;
-            println!("device: {}", vulkan.device_info());
-            Backend::Vulkan(Box::new(vulkan))
-        }
-        Some(other) => return Err(invalid("--backend", other)),
-    };
+    let backend = backend(args)?;
 
     let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
     description.set("input", name(input).unwrap_or_default());
@@ -782,6 +816,38 @@ pub fn focus(args: &[&str]) -> Result<()> {
     writer.finish(&description, looks, flip)?;
     println!("wrote {}.*", output.display());
     Ok(())
+}
+
+/// The back-projector the options ask for.
+fn backend(args: &Arguments) -> Result<Backend> {
+    Ok(match args.get("--backend") {
+        None | Some("cpu") => {
+            for name in ["--device", "--workgroup"] {
+                if args.get(name).is_some() {
+                    return Err(format!("{name} needs --backend vulkan").into());
+                }
+            }
+            Backend::Cpu
+        }
+        Some("vulkan") => {
+            let device =
+                args.get("--device").map_or(DeviceSelector::Best, |d| {
+                    match d.parse::<DeviceSelector>() {
+                        Ok(device) => device,
+                        Err(never) => match never {},
+                    }
+                });
+            let workgroup_size = args.parse("--workgroup")?.unwrap_or(DEFAULT_WORKGROUP_SIZE);
+            let vulkan = VulkanBackprojector::new(VulkanConfig {
+                device,
+                workgroup_size,
+                ..VulkanConfig::default()
+            })?;
+            println!("device: {}", vulkan.device_info());
+            Backend::Vulkan(Box::new(vulkan))
+        }
+        Some(other) => return Err(invalid("--backend", other)),
+    })
 }
 
 /// A block of pixels.
@@ -1253,6 +1319,83 @@ impl RadarImage {
         let centre = doppler * self.grid.line_interval;
         Ok(find(View::new(&data, columns), expected, reach, centre))
     }
+}
+
+/// Predicts and measures surveyed reflectors in an L0B product.
+pub fn reflectors_in_echoes(args: &[&str]) -> Result<()> {
+    let known = [
+        "--csv",
+        "--input",
+        "--output",
+        "--search",
+        "--min-rcs",
+        "--channel",
+        "--rslc",
+        "--orbit",
+        "--attitude",
+        "--ext-cal",
+        "--antenna-pattern",
+        "--int-cal",
+        "--rfi",
+        "--caltone",
+        "--dem",
+        "--geoid",
+        "--height",
+        "--doppler",
+        "--azimuth-resolution",
+        "--azimuth-window",
+        "--look",
+        "--range-window",
+        "--range-delay",
+        "--troposphere",
+        "--timing",
+        "--balance",
+        "--interpolation",
+        "--backend",
+        "--device",
+        "--workgroup",
+    ];
+    let args = Arguments::new(args, &known, &["--equalise", "--breakdown"])?;
+    let search = args.number("--search")?.unwrap_or(30.0);
+    if !(0.0..=1000.0).contains(&search) {
+        return Err(invalid("--search", &search.to_string()));
+    }
+    let least = 10f64.powf(0.1 * args.number("--min-rcs")?.unwrap_or(20.0));
+    let csv = args.required("--csv")?;
+    let (surveys, left_out) = ancillary::read(csv.as_ref(), parse_reflectors)?;
+    let output = args.get("--output");
+    let backend = backend(&args)?;
+    let Setup {
+        channel,
+        side,
+        orbit,
+        settings,
+        ..
+    } = setup(&args)?;
+    let mut report = String::new();
+    let mut tell = |line: &str| {
+        println!("{line}");
+        report.push_str(line);
+        report.push('\n');
+    };
+    for line in left_out {
+        tell(&format!("left out, as the position is impossible: {line}"));
+    }
+    let options = Options {
+        search,
+        least,
+        breakdown: args.get("--breakdown").is_some(),
+    };
+    let channel = (&channel, side);
+    let outcome = survey(
+        channel, &orbit, &settings, &backend, &surveys, options, &mut tell,
+    )?;
+    if let Some(name) = output {
+        std::fs::write(format!("{name}.csv"), outcome.csv)?;
+        std::fs::write(format!("{name}.txt"), report)?;
+        println!("wrote {name}.csv and .txt");
+    }
+    Ok(())
 }
 
 /// Position errors and responses of surveyed reflectors.

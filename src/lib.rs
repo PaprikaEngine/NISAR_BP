@@ -64,6 +64,9 @@ pub mod rfi;
 pub mod rslc;
 pub mod scene;
 pub mod sim;
+#[cfg(feature = "hdf5")]
+pub mod survey;
+pub mod tides;
 pub mod tiling;
 pub mod utc;
 pub mod vulkan;

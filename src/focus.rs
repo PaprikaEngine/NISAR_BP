@@ -403,6 +403,17 @@ impl EchoCache {
     }
 }
 
+/// How the processed beam passes over a point; see [`Focuser::pass`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pass {
+    /// When its middle does, and when it starts and stops to see the point.
+    pub time: f64,
+    pub start: f64,
+    pub end: f64,
+    /// As [`Block::coverage`].
+    pub coverage: f64,
+}
+
 /// Focuses parts of one channel.
 pub struct Focuser<'a> {
     channel: &'a Channel,
@@ -512,6 +523,19 @@ impl<'a> Focuser<'a> {
             time = time_at_sine(self.orbit, x, sine, time)?;
         }
         Ok((sine, time))
+    }
+
+    /// When the processed beam sees `x`, and for which share of that it was recorded.
+    pub fn pass(&self, x: Vec3) -> Result<Pass> {
+        let (sine, time) = self.beam_centre(x)?;
+        let (start, end) = self.aperture(x, (sine, time))?;
+        let atmosphere = self.atmosphere(self.orbit.state(time)?.position, x);
+        Ok(Pass {
+            time,
+            start,
+            end,
+            coverage: self.coverage(x, (start, end), atmosphere)?.into(),
+        })
     }
 
     /// When the beam around `centre` starts and stops to see `x`.

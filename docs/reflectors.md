@@ -1,0 +1,230 @@
+# Absolute accuracy: corner reflectors at Rosamond
+
+The first comparison of the processor with something that is known independently: surveyed
+corner reflectors on the dry lake at Rosamond, California. Everything else in these
+documents compares with the official product or with ourselves.
+
+Product: `NISAR_L0_PR_RRSD_039_013_D_238S_20261224T023847_20261224T024155_P05036_F_J_001.h5`,
+descending, left-looking, 24 December 2026, 357867 pulses. Band A has 40 MHz at 1239 MHz, band B
+5 MHz at 1293.5 MHz. Surveys: `NISAR_ANC_CORNER_REFLECTORS_008.csv`.
+
+## Result
+
+| 13 reflectors, HH | along track | slant range |
+|---|---|---|
+| A, measured minus predicted, mean ± standard deviation | -0.180 ± 0.065 m | **+1.670 ± 0.028 m** |
+| A, left after tide, troposphere and ionosphere are estimated | -0.15 m, ionosphere unknown to some 0.4 m | **-0.6 ± 0.5 m** |
+| B, measured minus predicted | -0.155 ± 0.122 m | **+5.47 ± 0.50 m** |
+
+- **The range delay of -57.125 m at 40 MHz** agrees with the ground to about 0.6 ± 0.5 m. The
+  ionosphere, about 2 m and known from global maps only, sets that limit. There is no
+  evidence for another value, and none was put in.
+- **The time along the track** fits the ground to 0.18 m, 26 µs. A gradient of the ionosphere could hide up to
+  about 0.7 m, so the time as such is right to some 0.1 ms. An error of 1 ms, 7 m, is ruled out, and so is stop-and-go
+  processing, which is off by 21 m.
+- **As delivered**, without a correction for the ionosphere, an image of this pass is 1.7 m too far in
+  slant range (2.7 m on the ground) and 0.2 m off along the track.
+- **Band B is wrong** by 3.8 m relative to A. Our images are not to be trusted to better than
+  that in B. The cause is unknown.
+
+This is one pass over one site, and all 13 reflectors are within 3.4 km of slant range and 0.4 s.
+It is one measurement of the offset, not 13. The scatter shows how precise the images are, not how accurate.
+
+## Repeating it
+
+```sh
+nisar-bp reflectors --input L0B.h5 --csv CORNER_REFLECTORS.csv --channel A/HH \
+    --orbit MOE.xml --attitude NRP.xml --ext-cal EXT_CAL.yaml --antenna-pattern ANTPAT.h5 \
+    --int-cal INT_CAL.h5 --rfi on --dem dem.tif --geoid geoid.tif --output rosamond
+```
+
+One call predicts which reflectors can be seen, focuses a patch around each of those (never the scene),
+measures, and prints the tables and the statistics below; `rosamond.csv` and `rosamond.txt` have
+the same. It takes about half a minute on the CPU, `--breakdown` a few minutes: that repeats
+everything with each correction left out. `--search` (30 m) limits the distance to the predicted
+place and `--min-rcs` (20 dB m²) the cross-section worth looking for. The back-projector is the one in double
+precision on the CPU; `--backend vulkan` gives the same means and standard deviations to the millimetre.
+
+## Which reflectors can be seen
+
+A trihedral reflector returns little unless the radar is inside its opening. `azimuth` in the
+file is the heading of the front edge of its base, and it **looks 90° to the right of that**, as in
+isce3's `cr_to_enu_rotation`: 170° looks to the west. The page of the array at `uavsar.jpl.nasa.gov` says
+the same of thirteen of them. `tilt` raises the direction of 35.26° in which the open corner points.
+
+A reflector is predicted to be visible if it is in service at the time, on the side the radar
+looks to, inside the receive window for the whole aperture, faces the radar, and has enough cross-section.
+
+| Of 69 in service (212 surveys) | | |
+|---|---|---|
+| Visible | 13 | N00R to N12R, 2.4 m, 31 to 33 dB m² expected |
+| Recorded, face away | 17 | N13R to N27R, S28R, S34R; 70° to 82° off |
+| Not recorded | 30 | Oklahoma, central and northern California, Indiana, Missouri |
+| On the other side | 9 | Alaska |
+| Rejected in measurement | 0 | |
+
+`NZ01` is left out, as its latitude in the file is impossible. The radar is in the west-north-west (288°) of
+the 13, 51° above the horizon and 15° to 21° off their axis. The incidence angle is 38.8° to 39.2°. All
+have the complete aperture, and the receive window moves 4.3 s or more before the middle of it, outside.
+Their `validity` is 5: shape and position are good, the file does not vouch for radiometry.
+Of the 17 that face away nothing is seen, as predicted: `array_map.png`.
+
+## Method
+
+- The surveyed position is moved from the survey to the pass with the velocity in the file
+  (-0.031 m in range, +0.001 m along the track).
+- Zero-Doppler time and slant range follow from the orbit (`MOE`). They are compared with the place of the
+  peak in a patch on the radar grid, upsampled, measured as in `src/analysis.rs`.
+- All corrections of `focus` are on: exact light time, `EXT_CAL` delays, antenna pattern,
+  `INT_CAL`, attitude (`NRP`), weights for gaps, isce3's static troposphere.
+- **Not** in the prediction: the tide of the solid Earth, which the command prints (IERS Conventions
+  2010, `src/tides.rs`, checked with their example to better than 6 mm), and the ionosphere.
+- The error expected from clutter is `δ sqrt(3 / (2 SCR)) / π` for a resolution δ (Bamler and Eineder,
+  IEEE GRSL 2(2), 2005).
+- The surveys are of the lower vertex, in IGS20, with 2 cm according to that page.
+
+## Each reflector, A/HH
+
+m, dB, dB m². ± is what clutter explains.
+
+| | along | ± | range | ± | SCR | width along | width range | PSLR along | PSLR range | ISLR along | ISLR range | RCS |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| N12R | -0.270 | 0.024 | +1.676 | 0.017 | 38.9 | 5.19 | 3.62 | -16.9 | -15.7 | -14.4 | -13.5 | 31.1 |
+| N11R | -0.109 | 0.025 | +1.676 | 0.017 | 38.5 | 5.23 | 3.62 | -17.1 | -16.1 | -14.7 | -13.4 | 31.0 |
+| N10R | -0.161 | 0.027 | +1.691 | 0.019 | 37.8 | 5.15 | 3.62 | -16.8 | -15.8 | -14.0 | -13.5 | 30.9 |
+| N09R | -0.251 | 0.022 | +1.664 | 0.015 | 39.7 | 5.18 | 3.65 | -17.3 | -16.6 | -14.6 | -13.8 | 31.9 |
+| N08R | -0.225 | 0.024 | +1.700 | 0.017 | 38.8 | 5.19 | 3.62 | -17.0 | -14.8 | -14.4 | -13.3 | 31.2 |
+| N07R | -0.183 | 0.023 | +1.691 | 0.016 | 39.3 | 5.15 | 3.66 | -16.7 | -15.8 | -14.0 | -14.0 | 31.9 |
+| N06R | -0.091 | 0.024 | +1.633 | 0.016 | 39.0 | 5.24 | 3.63 | -17.2 | -15.3 | -14.8 | -13.4 | 31.5 |
+| N05R | -0.192 | 0.024 | +1.692 | 0.016 | 39.0 | 5.19 | 3.63 | -17.4 | -15.5 | -14.5 | -13.6 | 31.2 |
+| N04R | -0.210 | 0.024 | +1.686 | 0.017 | 38.7 | 5.22 | 3.61 | -17.4 | -15.1 | -14.6 | -13.2 | 31.3 |
+| N03R | -0.100 | 0.020 | +1.622 | 0.014 | 40.4 | 5.13 | 3.65 | -16.5 | -16.0 | -13.8 | -14.1 | 32.2 |
+| N02R | -0.207 | 0.023 | +1.680 | 0.016 | 39.1 | 5.16 | 3.66 | -16.8 | -15.5 | -14.1 | -13.9 | 31.1 |
+| N01R | -0.248 | 0.026 | +1.617 | 0.018 | 38.2 | 5.17 | 3.66 | -17.2 | -15.3 | -13.9 | -13.9 | 30.8 |
+| N00R | -0.088 | 0.027 | +1.679 | 0.019 | 37.7 | 5.16 | 3.65 | -16.4 | -15.3 | -14.1 | -13.8 | 31.3 |
+
+The scatter in range, 0.028 m, is little more than the 0.016 m from clutter and the 0.02 m of the
+survey give together. Along the track it is 0.065 m where clutter gives 0.024 m. There is no significant trend
+with range (+0.009 ± 0.007 m per km), time or height, but the array is too small and too flat to exclude one.
+
+### Bands and polarisations
+
+| | found | along | range | mean SCR |
+|---|---|---|---|---|
+| A/HH | 13 | -0.180 ± 0.065 | +1.670 ± 0.028 | 38.9 dB |
+| A/HH, interference left in | 13 | -0.191 ± 0.092 | +1.675 ± 0.041 | 33 dB |
+| A/HV | 13 | +0.058 ± 0.411 | +1.485 ± 0.252 | 19.3 dB |
+| B/HH | 13 | -0.155 ± 0.122 | +5.466 ± 0.502 | 28.0 dB |
+| B/HV | 0 | | | below 15 dB |
+
+HV is 23 dB below HH, as it should be small for a trihedral. What there is comes from Faraday rotation and
+crosstalk. Interference has to be removed to find it. Its position only confirms that of HH roughly.
+
+### Response and radiometry
+
+| Mean of 13 | A/HH | expected | B/HH | expected |
+|---|---|---|---|---|
+| -3 dB width along track | 5.18 m | 5.11 m | 5.16 m | 5.1 m |
+| -3 dB width in range | 3.64 m | 3.58 m | 29.3 m | 28.7 m |
+| PSLR along, range | -17.0, -15.6 dB | -16.5, -16.8 dB | -16.6, -13.9 dB | |
+| ISLR along, range | -14.3, -13.7 dB | | -12.2, -10.1 dB | |
+| Cross-section over theory | -0.12 ± 0.44 dB | 0 | +0.10 ± 0.42 dB | 0 |
+
+Focusing is as good as theory to 2 % in width. ISLR has clutter in it. The cross-section is the peak
+of β0 times the two -3 dB widths (isce3's "box" method), and theory is the formula of isce3 for a
+triangular trihedral seen from this direction. Without removal of interference it is +0.08 dB in A and +0.73 dB
+in B; without a DEM +0.01 dB in A. The constants are NISAR's own, which come from other reflectors of this kind.
+The mesh of these is perforated, and the file does not call them good for radiometry.
+
+The phase at the predicted range is scattered over the whole circle. 1 rad is 19 mm of range,
+the accuracy of the survey, so this says nothing.
+
+## What each correction does
+
+A/HH, change of the mean when it is left out (`--breakdown`):
+
+| Left out | along | range | standard deviation then (along, range) |
+|---|---|---|---|
+| Exact light time (stop-and-go) | **-21.194 m** | +0.001 m | 0.075, 0.027 m |
+| Range delay (0 instead of -57.125 m) | +0.868 m | **+57.119 m** | 0.066, 0.028 m |
+| Troposphere | +0.040 m | **+2.650 m** | 0.065, 0.029 m |
+| Removal of interference | -0.011 m | +0.005 m | **0.092, 0.041 m** |
+| Antenna pattern and calibration | -0.002 m | 0.000 m | 0.065, 0.028 m |
+| Weights for gaps and intervals | +0.002 m | -0.001 m | 0.064, 0.027 m |
+| DEM (reflector heights are used anyway) | +0.001 m | 0.000 m | 0.065, 0.028 m |
+| Second half of the beam | +0.130 m | +0.042 m | 0.094, 0.028 m |
+| First half of the beam | -0.105 m | -0.044 m | 0.094, 0.032 m |
+
+The halves of the beam differ by 0.24 m along the track, as they do by 0.31 m at Tokyo
+([tokyo.md](tokyo.md)). That is some 0.08 rad of quadratic phase at the ends of the aperture. It is unexplained; a
+curved ionosphere is one candidate.
+
+## Error budget
+
+| m | range | along | from |
+|---|---|---|---|
+| Measured minus predicted | **+1.67** | **-0.18** | A/HH; mean known to 0.01, 0.02 |
+| Tide of the solid Earth | +0.11 | -0.03 | computed, 0.01 |
+| Troposphere beyond the static model | +0.16 ± 0.05 | 0.00 | pressure at three airports, 945.7 hPa at the site; 4.7 mm of water vapour, 0.04 m of the 0.16 |
+| Ionosphere | **+2.0 ± 0.5** | 0 to +0.7 | maps, see below |
+| Survey, drift of the plate | ± 0.02 | ± 0.02 | drift of 0.03 is in the prediction |
+| **Left** | **-0.6 ± 0.5** | **-0.15, or down to -0.85 with the ionosphere** | |
+
+**Ionosphere.** Global maps of electron content for the time give 2.2 to 2.4 m of slant delay at 1239 MHz up to
+the GNSS satellites (8.4 to 9.1 TECU; UPC's two, CODE's two forecasts). CODE's, ESA's and JPL's maps for the
+day before give 2.6 to 3.1 m. NISAR is at 747 km, and some 85 ± 10 % is below it: an assumption, not a
+measurement. Final maps for the day were not published yet. Independently, HV over HH of the
+reflectors, if all of it were Faraday rotation, gives about 7.5 TECU, 2.0 m. Crosstalk makes that uncertain by about 5
+TECU. Along the track the maps' gradients differ too much to correct with.
+
+The remainder of -0.6 m is about one standard deviation. If it is real, the delay should be larger by as much, but
+NISAR determined its delay on reflectors in Oklahoma with the ionosphere removed and the same static
+troposphere, so 0.3 m of tide and troposphere may in part be absorbed in it.
+
+`errors.png` (see "Files") shows this.
+
+### Band B
+
+The dispersive difference between the bands is 0.2 m at most, but B is 3.8 m further than A. Townscape a
+few kilometres away shows the same without any reflector: 3.6 ± 0.4 m. **At Tokyo it is 7.2 ± 0.2 m**
+with the same method, so it is no constant that a better delay for B would remove. Against the ground B is wrong
+by +3.4 ± 0.5 m here. The grids of the bands start 4 samples of A apart from one pass to
+the other; whether that has to do with it was not found out. Nothing was changed.
+
+## Against NISAR's own numbers
+
+- **Requirement** L2-PSR-454, absolute geolocation: ±10 % of the resolution of the SLC (Calibration and
+  Validation Plan, JPL D-80829, draft V0.9 of 2018, table 4-1). At 40 MHz that is about 0.4 m in range and 0.5 m along
+  the track. A later version may differ.
+- **Reached**, by the project itself: about 0.2 m in range on average for 40 MHz HH in Oklahoma, after
+  correction of the ionosphere (Fattahi et al., Fringe 2026). For geocoded images they report 8 m east-west before
+  and 0.7 ± 0.6 m after it on descending passes.
+- **Here**: 1.67 m in range without and -0.6 ± 0.5 m with a correction from maps. That is compatible with the
+  requirement and does not show that it is met. Along the track, 0.18 m is within it, as long as the
+  unknown part of the ionosphere is left aside.
+
+## Files
+
+In `/data/out/rosamond/`:
+
+| | |
+|---|---|
+| `array_map.png` | the array in A/HH, with those that face the radar and those that do not |
+| `response_n06r.png` | chip and cuts of N06R |
+| `errors.png` | the 13 errors, and the budget in range |
+| `a_hh`, `a_hv`, `b_hh`, `b_hv` | `.csv` and `.txt` of the command; `_norfi`: interference left in |
+| `a_hh_breakdown`, `b_hh_breakdown` | with each correction left out |
+| `analysis/` | scripts for ionosphere, troposphere, Faraday rotation, A against B, figures |
+
+## Not verified
+
+- **The ionosphere**, the largest term, was estimated from maps with a resolution of hundreds of kilometres, partly
+  forecasts, and an assumed share below the satellite. The sign of the Faraday rotation was not checked.
+- The range delay at 40 MHz to better than some 0.6 m, and whether it is the same on other passes.
+- Why band B is off, and by an amount that changes; the delay of B as such.
+- The cause of the 0.24 m between the halves of the beam.
+- Dependence on range, height or time in the scene: 13 reflectors in one row cannot show it.
+- The official RSLC of this pass was not at hand. NISAR's reflector-based numbers were taken from slides.
+- Ascending passes, the site in Oklahoma, 20 and 80 MHz, VV and VH, right-looking geometry.
+- Radiometry beyond consistency with NISAR's constants. Cross-polar radiometry not at all.
+- Orbit: only the medium-precision one was used. An error of some centimetres would be in the numbers.

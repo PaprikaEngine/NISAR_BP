@@ -39,6 +39,7 @@ use nisar_bp::{
     rfi::{Cleaning, Pulses, ToneRank},
     rslc::{DopplerTable, RadarGrid, RslcFile},
     sim::{AzimuthPattern, PointTarget, RangeWindow},
+    survey::{Options, survey},
     utc::UtcTime,
     vulkan::VulkanError,
 };
@@ -253,9 +254,19 @@ const MIDDLE: f64 = 25_923.4;
 
 /// Inclined circular orbit in the frame of the rotating Earth.
 fn state(time: f64) -> StateVector {
+    state_from(time, 0.7)
+}
+
+/// At the same latitude, but on the way south.
+fn descending(time: f64) -> StateVector {
+    state_from(time, PI - 0.7)
+}
+
+/// With an angle from the equator of `start` rad in the middle of the aperture.
+fn state_from(time: f64, start: f64) -> StateVector {
     let (radius, rate, inclination) = (7.118e6, 1.0512e-3, 98.4f64.to_radians());
     let t = time - MIDDLE;
-    let (sin_u, cos_u) = (rate * t + 0.7).sin_cos();
+    let (sin_u, cos_u) = (rate * t + start).sin_cos();
     let (sin_i, cos_i) = inclination.sin_cos();
     let position = Vec3::new(cos_u, sin_u * cos_i, sin_u * sin_i) * radius;
     let velocity = Vec3::new(-sin_u, cos_u * cos_i, cos_u * sin_i) * (radius * rate);
@@ -271,7 +282,7 @@ fn state(time: f64) -> StateVector {
 }
 
 /// Ground on the WGS84 ellipsoid, seen to the left at zero Doppler.
-fn ground(look_angle: f64) -> GroundPatch {
+fn ground(state: fn(f64) -> StateVector, look_angle: f64) -> GroundPatch {
     let s = state(MIDDLE);
     let ahead = s.velocity.normalized();
     let down = -s.position;
@@ -332,8 +343,18 @@ fn scene_with(n: usize, direction: ChirpDirection, encoding: Encoding, timing: T
 
 /// `chirp` has to have the default bandwidth.
 fn scene_of(n: usize, chirp: Chirp, encoding: Encoding, timing: Timing) -> Scene {
+    scene_from(state, n, chirp, encoding, timing)
+}
+
+fn scene_from(
+    state: fn(f64) -> StateVector,
+    n: usize,
+    chirp: Chirp,
+    encoding: Encoding,
+    timing: Timing,
+) -> Scene {
     let params = RadarParams::default();
-    let ground = ground(params.look_angle);
+    let ground = ground(state, params.look_angle);
     let mut time = MIDDLE - 0.5 * n as f64 / params.prf;
     let times: Vec<f64> = (0..n)
         .map(|i| {
@@ -1409,6 +1430,118 @@ fn surveyed_reflector_end_to_end() {
     let towards = (target - state.position).normalized();
     assert!((along - (target - x).dot(ahead)).abs() < 0.05);
     assert!((across - (target - x).dot(towards)).abs() < 0.05);
+}
+
+/// What the command does, from the files to the table: a descending pass that looks left,
+/// and reflectors of which only one can answer.
+#[test]
+fn survey_of_reflectors_end_to_end() {
+    let scene = scene_from(
+        descending,
+        PULSES,
+        Chirp::new(RadarParams::default().range_bandwidth),
+        Encoding::Single,
+        Timing::LightTime,
+    );
+    let path = write(&scene.product, "command");
+    let target = scene.ground.point(TARGET.0, TARGET.1);
+    let place = WGS84.to_geodetic(target);
+    let antenna = descending(MIDDLE);
+    assert!(antenna.velocity.z < 0.0);
+    let east = Vec3::new(-place.longitude.sin(), place.longitude.cos(), 0.0);
+    let north = place.up().cross(east);
+    let towards = (antenna.position - target).normalized();
+    // Seen from the ground the radar is in the west.
+    let heading = towards.dot(east).atan2(towards.dot(north)).to_degrees();
+    assert!((-120.0..-60.0).contains(&heading), "{heading}");
+
+    let entry = |id: &str, x: Vec3, azimuth: f64, side: f64, validity: u32| {
+        let g = WGS84.to_geodetic(x);
+        format!(
+            "{id},{:.11},{:.11},{:.5},{:.3},12,{side},2025-12-24T00:00:00,{validity},0,0,0,\
+             Triangular\n",
+            g.latitude.to_degrees(),
+            g.longitude.to_degrees(),
+            g.height,
+            azimuth.rem_euclid(360.0)
+        )
+    };
+    // A reflector looks to the right of its heading.
+    let facing = heading - 90.0;
+    let antipode = Vec3::new(-target.x, -target.y, target.z);
+    // Mirrored at the plane of the orbit, about.
+    let nadir = antenna.position * (target.norm() / antenna.position.norm());
+    let across = (target - nadir) * 2.0;
+    let mut csv = entry("SEEN", target + north * 0.5, facing, 2.4, 7);
+    csv += &entry("AWAY", target, facing + 180.0, 2.4, 7);
+    csv += &entry("SMALL", target, facing, 0.3, 7);
+    csv += &entry("BROKEN", target, facing, 2.4, 0);
+    csv += &entry(
+        "LATER",
+        target + antenna.velocity.normalized() * 1.5e5,
+        facing,
+        2.4,
+        7,
+    );
+    csv += &entry("RIGHT", target - across, facing, 2.4, 7);
+    csv += &entry("OTHER", antipode, facing, 2.4, 7);
+    let (surveys, _) = parse_reflectors(&csv).unwrap();
+    let file = L0bFile::open(path.as_ref()).unwrap();
+    let channel = file.channel(HV).unwrap();
+    let orbit = file.orbit(channel.epoch()).unwrap();
+    let settings = Settings {
+        azimuth_resolution: 9.0,
+        range_filter: RangeFilter::Kaiser(0.0),
+        troposphere: false,
+        ..Settings::nisar(Centroid::Doppler(0.0))
+    };
+    let options = Options {
+        search: 30.0,
+        least: 100.0,
+        breakdown: true,
+    };
+    let mut text = String::new();
+    let outcome = survey(
+        (&channel, file.look_side().unwrap()),
+        &orbit,
+        &settings,
+        &Backend::Cpu,
+        &surveys,
+        options,
+        &mut |line| text = format!("{text}{line}\n"),
+    )
+    .unwrap();
+    println!("{text}");
+    assert!(text.contains("stop-and-go (1 found)"));
+    let csv = outcome.csv;
+    let mut lines = csv.lines().map(|l| l.split(',').collect::<Vec<_>>());
+    let header = lines.next().unwrap();
+    let rows: Vec<Vec<&str>> = lines.collect();
+    assert!(rows.iter().all(|r| r.len() == header.len()));
+    let value = |id: &str, name: &str| -> &str {
+        let row = rows.iter().find(|r| r[0] == id).unwrap();
+        row[header.iter().position(|h| *h == name).unwrap()]
+    };
+    // The one out of service is not mentioned.
+    assert_eq!(rows.len(), 6);
+    for (id, expected) in [
+        ("SEEN", "visible"),
+        ("AWAY", "faces away"),
+        ("SMALL", "weak"),
+        ("LATER", "not recorded"),
+        ("RIGHT", "wrong side"),
+    ] {
+        assert_eq!(value(id, "visibility"), expected, "{id}");
+    }
+    assert_ne!(value("OTHER", "visibility"), "visible");
+    // The survey is wrong by half a metre to the north, so the target is to the south.
+    let number = |name: &str| value("SEEN", name).parse::<f64>().unwrap();
+    let along = north.dot(antenna.velocity.normalized()) * -0.5;
+    let range = north.dot(-towards) * -0.5;
+    assert_eq!(value("SEEN", "found"), "1");
+    assert!((number("along_error_m") - along).abs() < 0.05);
+    assert!((number("range_error_m") - range).abs() < 0.05);
+    assert_eq!(value("AWAY", "found"), "");
 }
 
 /// Corrections belong to the echoes, not to a block of pixels: the image is the same
