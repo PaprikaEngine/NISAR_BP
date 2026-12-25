@@ -16,7 +16,8 @@
 //! Real data go through `focus`, with the feature
 //! `hdf5`. What they need besides is in [`ancillary`] (orbit, attitude and calibration
 //! files), `pointing` (where the beam looks), `antenna` (its elevation pattern) and
-//! [`rfi`] (interference). [`reflectors`] checks positions against surveys.
+//! [`rfi`] (interference); [`ionosphere`] has the delay by free electrons. [`reflectors`]
+//! checks positions against surveys.
 //!
 //! Simplifications in the simulators: the antenna looks where the velocity says; the
 //! range band is centred on zero frequency. Range compression discards the lags at which
@@ -47,6 +48,7 @@ pub mod geometry;
 pub mod grid;
 pub mod image;
 pub mod interp;
+pub mod ionosphere;
 #[cfg(feature = "hdf5")]
 pub mod l0b;
 pub mod math;

@@ -245,7 +245,7 @@ So it is not an error of ours. The arithmetic is: without the delays of `EXT_CAL
 at 40+5 MHz and +15.4 m at 20+5 MHz. The instrument thus changes the offset between its bands by
 14.9 m (99 ns) from mode to mode, but `EXT_CAL_05` changes the delay of A by only 3.9 m and has one
 value for 5 MHz, whatever A is. One value for B cannot fit both modes. The ionosphere is no
-explanation: some 0.3 m for 10 TECU. No document was found that gives the 99 ns or its cause,
+explanation: it puts A 0.1 to 0.2 m *further* than B ([ionosphere.md](ionosphere.md)). No document was found that gives the 99 ns or its cause,
 nor the -1.6 m from near to far range.
 
 ## Consistency

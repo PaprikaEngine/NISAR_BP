@@ -29,6 +29,7 @@ Both were followed as they are.
 | `EXT_CAL`, YAML | `NISAR_ANC_AUX` | `--ext-cal` | `ancillary::ExternalCalibration` | common and differential delay, differential phase, radiometric scale factor, reference range, validity. A slope of the factor other than 0 is refused |
 | `ANTPAT`, HDF5 | `NISAR_ANC_AUX` | `--antenna-pattern` | `antenna` | `/RX##{H,V}/elevation/{angle,copol_pattern}`: complex beams of the 12 feeds |
 | `INT_CAL`, HDF5 | `NISAR_ANC_AUX` | `--int-cal` | `antenna` | `/{H,V}POL/timeToAngle`, `/angleToCoefficient`: weights on receive; `/channelAdjustment`: gains of the channels |
+| `TEC`, JSON | `NISAR_TEC` | `--tec` | `ionosphere::TecFile` | electron content, see below |
 | `CORNER_REFLECTORS`, CSV | `NISAR_ANC_AUX` | `reflectors --csv` | `reflectors` | surveyed positions, dates, velocities, validity |
 
 Only the versions in the first table, and versions 004 to 008 of the reflectors, were
@@ -67,6 +68,29 @@ identical to what the RSLC contains (0.0 m, 2e-16 in the quaternions):
 |---|---|
 | Along track, right, up | +20.34, +2.8, -11.25 m |
 | Rotation around x, y, z of the antenna | about -15, -7, -23 mdeg |
+
+## TEC files
+
+`NISAR_ANC_TEC_<created>_<start>_<end>_s015.json`: electron content on two lines of sight, near range (`Nr`) and
+far range (`Fr`), every 10 s for 25 h. Two files were read, of version 015. No specification was at
+hand; how the meanings were found is in [ionosphere.md](ionosphere.md#sources).
+
+| Field | Meaning | Use |
+|---|---|---|
+| `productType` | `TEC` | anything else is refused |
+| `product version` | `015` | in the records |
+| `invalidData` | -999.9 | samples with this value are left out |
+| `utc` | time of the sample | |
+| `xSat`, `ySat`, `zSat` | satellite, Earth-fixed, m | must be within 1 km of the orbit |
+| `xIppNr` ..., `xIppFr` ... | where the line of sight crosses 450 km, m | gives the slant range and the side |
+| `totTecNr`, `totTecFr` | vertical content up to the GNSS satellites, TECU | |
+| `topTecNr`, `topTecFr` | vertical content above NISAR, TECU | subtracted |
+| `topTecNrDataFlag`, `topTecFrDataFlag` | 1: the topside is not to be trusted | then the total is used, as in isce3 |
+| `totTecErrNr`, `topTecErrNr`, ... `Fr` | their errors, TECU | read, not used for the correction |
+
+Not used: `x/y/zTpp..` (points at 2350 km), `nTpp..`, `utcSecRcv..`, `totTecGIMErr..`, `receiverBias..`.
+
+IONEX files (`--ionex`) are not NISAR's; see [ionosphere.md](ionosphere.md#global-maps-ionex).
 
 ## Corner reflectors
 

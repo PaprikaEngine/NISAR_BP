@@ -27,6 +27,7 @@ use nisar_bp::{
     },
     geolocation::{Attitude, ConstantHeight, LookSide, locate_zero_doppler},
     geometry::{SPEED_OF_LIGHT, Timing},
+    ionosphere::{Ionex, Ionosphere, Profile as Content, Share, TecFile},
     l0b::{Channel, ChannelId, L0bFile},
     orbit::{Orbit, WGS84},
     pointing::Geometry,
@@ -36,7 +37,7 @@ use nisar_bp::{
     rfi::{Cleaning, ToneRank},
     rslc::{DopplerTable, RadarGrid, RslcFile},
     sim::RangeWindow,
-    survey::{Options, survey},
+    survey::{Options, survey_with_tide},
     utc::UtcTime,
     vulkan::DeviceSelector,
 };
@@ -83,6 +84,11 @@ focus options (real data; needs the feature hdf5):
   --equalise                  takes no value; divide the chirp spectrum out
   --range-delay <m>|none      correction of the range axis (default: from the RSLC)
   --troposphere on|off        delay of the dry atmosphere (default: on, as RSLC)
+  --tec <json>                correct for the ionosphere with a TEC file of NISAR that
+                              covers the pass (default: no correction, as RSLC) ...
+  --ionex <file>              ... or with global maps, not compressed, and ...
+  --tec-below <0..1>          ... the share of their content below the satellite
+  --iono-azimuth on|off       also its shift along the track (default: on)
   --timing exact|stop-and-go  (default: exact)
   --balance gaps|intervals|none   weights for varying pulse intervals, and for
                               ranges missed while transmitting (default: gaps)
@@ -118,11 +124,17 @@ reflectors options (surveyed corner reflectors; needs the feature hdf5):
       --search <m>            distance from the expected place (default: 30)
       --min-rcs <dB m2>       leave out weaker ones (default: 20)
       --breakdown             takes no value; also with each correction left out
+      --tide on|off           predict with the tide of the solid Earth (default: off)
                               Without --input, measures them in an image:
   --image <name>              output of focus --radar-grid to look for them in ...
   --rslc <file>               ... or an RSLC product, with --channel (default: A/HH)
   --orbit rslc|<xml>          orbit to place them with (default: rslc)
-  --search <m>                distance from the expected place (default: 30)";
+  --search <m>                distance from the expected place (default: 30)
+
+ionosphere options (delays during a pass; needs the feature hdf5):
+  --input <file>              L0B product, for its time and frequencies
+  --orbit l0b|<xml>           as for focus
+  --tec, --ionex, --tec-below as for focus; both sources can be given, to compare";
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -296,6 +308,10 @@ pub fn focus(args: &[&str]) -> Result<()> {
             "--range-window",
             "--range-delay",
             "--troposphere",
+            "--tec",
+            "--ionex",
+            "--tec-below",
+            "--iono-azimuth",
             "--timing",
             "--balance",
             "--min-coverage",
@@ -466,6 +482,17 @@ fn setup<'a>(args: &Arguments<'a>) -> Result<Setup<'a>> {
         Some(other) => Err(invalid(name, other)),
     };
     settings.troposphere = switch("--troposphere", true)?;
+    settings.ionosphere = match profiles(args, epoch, times, (&orbit, side))? {
+        (Some(_), Some(_)) => return Err("--tec and --ionex exclude each other".into()),
+        (Some(profile), None) | (None, Some(profile)) => {
+            let azimuth = switch("--iono-azimuth", true)?;
+            Some(Arc::new(Ionosphere { profile, azimuth }))
+        }
+        (None, None) if args.get("--iono-azimuth").is_some() => {
+            return Err("--iono-azimuth needs --tec or --ionex".into());
+        }
+        (None, None) => None,
+    };
     settings.timing = match args.get("--timing") {
         None | Some("exact") => Timing::LightTime,
         Some("stop-and-go") => Timing::StopAndGo,
@@ -517,6 +544,135 @@ fn setup<'a>(args: &Arguments<'a>) -> Result<Setup<'a>> {
         attitude_source,
         doppler_source,
     })
+}
+
+/// The ionosphere during a pass, `times` after `epoch`, by `--tec` and by `--ionex`.
+fn profiles(
+    args: &Arguments,
+    epoch: UtcTime,
+    times: (f64, f64),
+    (orbit, side): (&Orbit, LookSide),
+) -> Result<(Option<Content>, Option<Content>)> {
+    let name = |path: &str| Path::new(path).file_name().map(|n| n.display().to_string());
+    let named = |path: &str, mut profile: Content| {
+        profile.source += &format!(" ({})", name(path).unwrap_or_default());
+        profile
+    };
+    let official = args.get("--tec").map(|path| {
+        let profile = ancillary::read(path.as_ref(), |json| {
+            TecFile::parse(json)?.profile(epoch, times, orbit, side)
+        });
+        profile.map(|p| named(path, p))
+    });
+    let below = args.number("--tec-below")?;
+    let maps = match (args.get("--ionex"), below) {
+        (None, None) => None,
+        (None, Some(_)) => return Err("--tec-below needs --ionex".into()),
+        (Some(_), None) => {
+            return Err(
+                "--ionex needs --tec-below, as maps include what is above the \
+                        satellite; see docs/ionosphere.md"
+                    .into(),
+            );
+        }
+        (Some(path), Some(below)) => {
+            let share =
+                Share::new(below).ok_or_else(|| invalid("--tec-below", &below.to_string()))?;
+            let profile = ancillary::read(path.as_ref(), |text| {
+                let maps = Ionex::parse(text)?;
+                if let Some(note) = &maps.offset_note {
+                    println!("note: {path} says \"{note}\"; it is NOT removed");
+                }
+                maps.profile(epoch, times, orbit, side, share)
+            })?;
+            Some(named(path, profile))
+        }
+    };
+    Ok((official.transpose()?, maps))
+}
+
+/// Prints the delays in the ionosphere during the pass of an L0B product.
+pub fn ionosphere(args: &[&str]) -> Result<()> {
+    let known = ["--input", "--orbit", "--tec", "--ionex", "--tec-below"];
+    let args = Arguments::new(args, &known, &[])?;
+    let file = L0bFile::open(Path::new(args.required("--input")?))?;
+    let side = file.look_side()?;
+    let mut channels: Vec<Channel> = Vec::new();
+    for id in file.channels()? {
+        if !channels.iter().any(|c| c.id().frequency == id.frequency) {
+            channels.push(file.channel(id)?);
+        }
+    }
+    let channel = channels.first().ok_or("no channels")?;
+    let epoch = channel.epoch();
+    let (Some(&first), Some(&last)) = (channel.times().first(), channel.times().last()) else {
+        return Err("the product has no pulses".into());
+    };
+    let orbit = match args.get("--orbit").unwrap_or("l0b") {
+        "l0b" => file.orbit(epoch)?,
+        path => ancillary::read(path.as_ref(), |xml| ancillary::parse_orbit(xml, epoch))?,
+    };
+    let (official, maps) = profiles(&args, epoch, (first, last), (&orbit, side))?;
+    if official.is_none() && maps.is_none() {
+        return Err("--tec or --ionex is required".into());
+    }
+    let end = channel.n_samples() - 1;
+    let ranges = [0, end / 2, end].map(|i| channel.slant_range(i));
+    println!(
+        "from {} to {}\nat slant ranges of {:.1}, {:.1} and {:.1} km: vertical content below the \
+         satellite, TECU,\nand for each band the delay, m one way, and the shift along the track, \
+         m on the ground",
+        epoch.plus(first),
+        epoch.plus(last),
+        ranges[0] / 1e3,
+        ranges[1] / 1e3,
+        ranges[2] / 1e3
+    );
+    for profile in [&official, &maps].into_iter().flatten() {
+        println!("\n{}", profile.source);
+        print!("  {:>27} {:>20}", "time", "TECU");
+        for c in &channels {
+            let title = format!(
+                "{} at {:.1} MHz",
+                c.id().frequency,
+                c.centre_frequency() * 1e-6
+            );
+            print!(" {title:>20} {:>20}", "along");
+        }
+        println!();
+        let steps = ((last - first) / 10.0).ceil().max(1.0) as usize;
+        for i in 0..=steps {
+            let time = first + (last - first) * i as f64 / steps as f64;
+            let state = orbit.state(time)?;
+            let speed = state.velocity.norm();
+            let three = |f: &dyn Fn(f64) -> Result<f64>| -> Result<String> {
+                let values: Vec<f64> = ranges.iter().map(|&r| f(r)).collect::<Result<_>>()?;
+                Ok(values.iter().map(|v| format!(" {v:>6.3}")).collect())
+            };
+            print!(
+                "  {:>27}{}",
+                epoch.plus(time).to_string(),
+                three(&|range| Ok(profile.vertical(time, range)))?
+            );
+            for c in &channels {
+                let frequency = c.centre_frequency();
+                let ground = |range| -> Result<_> {
+                    let x = locate_zero_doppler(&orbit, time, range, side, &ConstantHeight(0.0))?;
+                    x.ok_or_else(|| "a range does not reach the ground".into())
+                };
+                let delay = three(&|range| {
+                    Ok(profile.delay(time, state.position, ground(range)?, frequency))
+                })?;
+                let shift = three(&|range| {
+                    let on_ground = speed * ground(range)?.norm() / state.position.norm();
+                    Ok(profile.azimuth_shift(time, range, speed, frequency) * on_ground)
+                })?;
+                print!("{delay}{shift}");
+            }
+            println!();
+        }
+    }
+    Ok(())
 }
 
 fn focus_grid(args: &Arguments) -> Result<()> {
@@ -642,6 +798,11 @@ fn focus_grid(args: &Arguments) -> Result<()> {
         },
     );
     description.set("troposphere", settings.troposphere);
+    // Not mentioned otherwise, so that descriptions stay as they were.
+    if let Some(ionosphere) = &settings.ionosphere {
+        description.set("ionosphere", &ionosphere.profile.source);
+        description.set("ionosphere_azimuth", ionosphere.azimuth);
+    }
     description.set("timing", format!("{:?}", settings.timing));
     description.set("balance", format!("{:?}", settings.balance));
     description.set("interpolation", settings.interpolation);
@@ -1184,6 +1345,8 @@ fn compare_images(image: &Product, reference: &Product) -> Result<()> {
         "attitude",
         "doppler",
         "range_delay",
+        "ionosphere",
+        "ionosphere_azimuth",
         "ext-cal",
         "antenna-pattern",
         "int-cal",
@@ -1348,6 +1511,11 @@ pub fn reflectors_in_echoes(args: &[&str]) -> Result<()> {
         "--range-window",
         "--range-delay",
         "--troposphere",
+        "--tec",
+        "--ionex",
+        "--tec-below",
+        "--iono-azimuth",
+        "--tide",
         "--timing",
         "--balance",
         "--interpolation",
@@ -1386,9 +1554,14 @@ pub fn reflectors_in_echoes(args: &[&str]) -> Result<()> {
         least,
         breakdown: args.get("--breakdown").is_some(),
     };
+    let tide = match args.get("--tide") {
+        None | Some("off") => false,
+        Some("on") => true,
+        Some(other) => return Err(invalid("--tide", other)),
+    };
     let channel = (&channel, side);
-    let outcome = survey(
-        channel, &orbit, &settings, &backend, &surveys, options, &mut tell,
+    let outcome = survey_with_tide(
+        channel, &orbit, &settings, &backend, &surveys, options, tide, &mut tell,
     )?;
     if let Some(name) = output {
         std::fs::write(format!("{name}.csv"), outcome.csv)?;

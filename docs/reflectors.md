@@ -13,11 +13,12 @@ descending, left-looking, 24 December 2026, 357867 pulses. Band A has 40 MHz at 
 | 13 reflectors, HH | along track | slant range |
 |---|---|---|
 | A, measured minus predicted, mean ± standard deviation | -0.180 ± 0.064 m | **+1.670 ± 0.028 m** |
-| A, left after tide, troposphere and ionosphere are estimated | -0.15 m, ionosphere unknown to some 0.4 m | **-0.6 ± 0.5 m** |
+| A, corrected for the ionosphere (forecast map) and the tide | -0.217 ± 0.064 m | **-0.118 ± 0.027 m** |
+| A, left after an estimate of the troposphere, too, with the uncertainty of the corrections | -0.2 m, or down to -0.9 m with other maps | **-0.3 ± 0.5 m** |
 | B, measured minus predicted | -0.155 ± 0.122 m | **+5.47 ± 0.50 m** |
 
-- **The range delay of -57.125 m at 40 MHz** agrees with the ground to about 0.6 ± 0.5 m. The
-  ionosphere, about 2 m and known from global maps only, sets that limit. There is no
+- **The range delay of -57.125 m at 40 MHz** agrees with the ground to about 0.3 ± 0.5 m. The
+  ionosphere, about 1.7 m and known from forecast global maps only, sets that limit. There is no
   evidence for another value, and none was put in.
 - **The time along the track** fits the ground to 0.18 m, 26 µs. A gradient of the ionosphere could hide up to
   about 0.7 m, so the time as such is right to some 0.1 ms. An error of 1 ms, 7 m, is ruled out, and so is stop-and-go
@@ -54,7 +55,8 @@ nisar-bp reflectors --input L0B.h5 --csv CORNER_REFLECTORS.csv --channel A/HH \
 
 One call predicts which reflectors can be seen, focuses a patch around each of those (never the scene),
 measures, and prints the tables and the statistics below; `rosamond.csv` and `rosamond.txt` have
-the same. It takes about half a minute on the CPU, `--breakdown` a few minutes: that repeats
+the same. `--tide on --tec FILE` corrects for the tide and the ionosphere
+([command](ionosphere.md#with-nisars-file)). It takes about half a minute on the CPU, `--breakdown` a few minutes: that repeats
 everything with each correction left out. `--search` (30 m) limits the distance to the predicted
 place and `--min-rcs` (20 dB m²) the cross-section worth looking for. The back-projector is the one in double
 precision on the CPU; `--backend vulkan` gives the same means and standard deviations to the millimetre.
@@ -92,7 +94,9 @@ Of the 17 that face away nothing is seen, as predicted: `array_map.png`.
 - All corrections of `focus` are on: exact light time, `EXT_CAL` delays, antenna pattern,
   `INT_CAL`, attitude (`NRP`), weights for gaps, isce3's static troposphere.
 - **Not** in the prediction: the tide of the solid Earth, which the command prints (IERS Conventions
-  2010, `src/tides.rs`, checked with their example to better than 6 mm), and the ionosphere.
+  2010, `src/tides.rs`, checked with their example to better than 6 mm), and the ionosphere. `--tide on` adds
+  the first to the prediction; `--tec` or `--ionex` correct the image for the second
+  ([ionosphere.md](ionosphere.md)). The tables below are without both.
 - The error expected from clutter is `δ sqrt(3 / (2 SCR)) / π` for a resolution δ (Bamler and Eineder,
   IEEE GRSL 2(2), 2005).
 - The surveys are of the lower vertex, in IGS20, with 2 cm according to that page.
@@ -180,22 +184,25 @@ curved ionosphere is one candidate.
 | Measured minus predicted | **+1.67** | **-0.18** | A/HH; mean known to 0.01, 0.02 |
 | Tide of the solid Earth | +0.11 | -0.03 | computed, 0.01 |
 | Troposphere beyond the static model | +0.16 ± 0.05 | 0.00 | pressure at three airports, 945.7 hPa at the site; 4.7 mm of water vapour, 0.04 m of the 0.16 |
-| Ionosphere | **+2.0 ± 0.5** | 0 to +0.7 | maps, see below |
+| Ionosphere | **+1.68 ± 0.5** | +0.04, other maps up to +0.70 | CODE's map, forecast by a day, 0.71 of it; see below |
 | Survey, drift of the plate | ± 0.02 | ± 0.02 | drift of 0.03 is in the prediction |
-| **Left** | **-0.6 ± 0.5** | **-0.15, or down to -0.85 with the ionosphere** | |
+| Focused at the wrong range before | | +0.02 | Doppler rate |
+| **Left** | **-0.28 ± 0.5** | **-0.22, or down to -0.9 with other maps** | |
 
-**Ionosphere.** Global maps of electron content for the time give 2.2 to 2.4 m of slant delay at 1239 MHz up to
-the GNSS satellites (8.4 to 9.1 TECU; UPC's two, CODE's two forecasts). CODE's, ESA's and JPL's maps for the
-day before give 2.6 to 3.1 m. NISAR is at 747 km, and some 85 ± 10 % is below it: an assumption, not a
-measurement. Final maps for the day were not published yet. Independently, HV over HH of the
-reflectors, if all of it were Faraday rotation, gives about 7.5 TECU, 2.0 m. Crosstalk makes that uncertain by about 5
-TECU. Along the track the maps' gradients differ too much to correct with.
+**Ionosphere.** [ionosphere.md](ionosphere.md#rosamond) has the method, the sources and all variants. NISAR's own TEC
+file, and rapid or final maps for the day, were not published yet. The map used is a forecast, chosen by
+how it did on the 15 days before. The delay is 1.56 to 1.70 m with the four maps there are, so
+the maps are not the main doubt; that is the share of the content below the satellite. 0.71 ± 0.2 is from the topside in
+NISAR's files of two other days. An earlier version of this table assumed 0.85 and had 2.0 ± 0.5 m, and
+-0.6 ± 0.5 m left. With 0.45, which the total in NISAR's files suggests, +0.3 m would be left, instead of -0.28 m.
+Independently, HV over HH of the reflectors, if all of it were Faraday rotation, gives about 7.5 TECU,
+2.0 m. Crosstalk makes that uncertain by about 5 TECU.
 
-The remainder of -0.6 m is about one standard deviation. If it is real, the delay should be larger by as much, but
-NISAR determined its delay on reflectors in Oklahoma with the ionosphere removed and the same static
-troposphere, so 0.3 m of tide and troposphere may in part be absorbed in it.
+The remainder is well within the uncertainty: there is no evidence for an error of the range delay, and none
+smaller than some 0.5 m can be excluded. NISAR determined its delay on reflectors in Oklahoma with the
+ionosphere removed and the same static troposphere, so 0.3 m of tide and troposphere may in part be absorbed in it.
 
-`errors.png` (see "Files") shows this.
+`errors.png` (see "Files") shows the budget of the earlier version.
 
 ### Band B
 
@@ -213,13 +220,13 @@ the other; whether that has to do with it was not found out. Nothing was changed
 - **Reached**, by the project itself: about 0.2 m in range on average for 40 MHz HH in Oklahoma, after
   correction of the ionosphere (Fattahi et al., Fringe 2026). For geocoded images they report 8 m east-west before
   and 0.7 ± 0.6 m after it on descending passes.
-- **Here**: 1.67 m in range without and -0.6 ± 0.5 m with a correction from maps. That is compatible with the
+- **Here**: 1.67 m in range without and -0.3 ± 0.5 m with all corrections. That is compatible with the
   requirement and does not show that it is met. Along the track, 0.18 m is within it, as long as the
   unknown part of the ionosphere is left aside.
 
 ## Files
 
-In `/data/out/rosamond_merged/`, the tables of the command with a delay for each pixel, named as
+In `/data/out/iono/`, the tables with the ionosphere corrected. In `/data/out/rosamond_merged/`, the tables of the command with a delay for each pixel, named as
 below. In `/data/out/rosamond/`, those with a delay for each block, and the figures and scripts:
 
 | | |
@@ -235,7 +242,7 @@ below. In `/data/out/rosamond/`, those with a delay for each block, and the figu
 
 - **The ionosphere**, the largest term, was estimated from maps with a resolution of hundreds of kilometres, partly
   forecasts, and an assumed share below the satellite. The sign of the Faraday rotation was not checked.
-- The range delay at 40 MHz to better than some 0.6 m, and whether it is the same on other passes.
+- The range delay at 40 MHz to better than some 0.5 m, and whether it is the same on other passes.
 - Why band B is off, and by an amount that changes; the delay of B as such.
 - The cause of the 0.24 m between the halves of the beam.
 - Dependence on range, height or time in the scene: 13 reflectors in one row cannot show it.

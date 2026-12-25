@@ -37,6 +37,7 @@ usage: nisar-bp [devices]
        nisar-bp bench single [options]
        nisar-bp focus --input <L0B file> --output <name> [options]
        nisar-bp compare --image <name> --rslc <RSLC file>
+       nisar-bp ionosphere --input <L0B file> --tec <file> [options]
 
 common options of simulate and bench single:
   --trajectory line|orbit|earth-fixed
@@ -116,8 +117,10 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         #[cfg(feature = "hdf5")]
         ["reflectors", options @ ..] => real::reflectors(options),
+        #[cfg(feature = "hdf5")]
+        ["ionosphere", options @ ..] => real::ionosphere(options),
         #[cfg(not(feature = "hdf5"))]
-        ["focus" | "compare" | "reflectors", ..] => {
+        ["focus" | "compare" | "reflectors" | "ionosphere", ..] => {
             Err("this needs a build with --features hdf5".into())
         }
         ["help" | "--help" | "-h"] => {

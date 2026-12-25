@@ -385,8 +385,8 @@ None of the reflectors in NISAR's files (versions 004 to 008) is in this scene, 
 within 6000 km of it. `nisar-bp reflectors` measures position errors and impulse responses
 of those in an image; [ancillary.md](ancillary.md) lists the sites. On simulated echoes with a
 survey a year old the error is 1 mm, and a survey that is wrong by 2 m is found out
-(`tests/l0b.rs`). Tides of the solid Earth and the ionosphere are not allowed for;
-at L band the latter can be metres.
+(`tests/l0b.rs`). Tides of the solid Earth and the ionosphere are allowed for only
+if asked (`--tide`, `--tec`); at L band the latter can be metres.
 
 ## Open
 
@@ -415,7 +415,7 @@ Not verified:
 Missing for a full product:
 
 - Apertures that span several L0B granules.
-- Ionosphere. The RSLC does not correct it either.
+- Ionosphere: only on request ([ionosphere.md](ionosphere.md)). The RSLC does not correct it either.
 - Tides of the solid Earth.
 
 ## Pictures
