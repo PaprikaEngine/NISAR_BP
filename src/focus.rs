@@ -11,8 +11,9 @@
 //! electronic delay the L0B product does not know. [`Settings::range_delay`] is the
 //! correction for the latter; it moves the range axis. The atmosphere
 //! ([`dry_troposphere`]) belongs to the range of each pixel. It therefore moves the
-//! place where the echo is looked up, for which one value per block is enough, *and*
-//! contributes `4π / λ` per metre to the phase, applied exactly for each pixel.
+//! place where the echo is looked up, for which one value per block is taken (within a
+//! block it varies by millimetres, and by 5 cm for 100 m of height), *and* contributes
+//! `4π / λ` per metre to the phase, applied exactly for each pixel.
 //!
 //! # Weights of the pulses
 //!
@@ -64,7 +65,7 @@ use crate::{
     l0b::{Channel, L0bError, ReadOptions, complement},
     orbit::{DenseOrbit, Ephemeris, Geodetic, Orbit, OrbitError, StateVector, WGS84},
     profile::Profile,
-    rangecomp::{Compressed, Compressor, SpectralWindow},
+    rangecomp::{Compressed, Compressor, Replica, SpectralWindow, nisar_half_length},
     rfi::Cleaning,
     rslc::{DopplerTable, RadarGrid},
     sim::RangeWindow,
@@ -87,7 +88,7 @@ pub const NISAR_RANGE_KAISER: f64 = 1.6;
 
 /// Line frequency of NISAR's RSLC products, Hz: `output_prf` in their run configuration.
 /// Their radiometric calibration refers to pixels of this spacing.
-const NISAR_LINE_FREQUENCY: f64 = 1520.0;
+pub const NISAR_LINE_FREQUENCY: f64 = 1520.0;
 
 #[derive(Debug)]
 pub enum FocusError {
@@ -176,6 +177,11 @@ pub struct Settings {
     /// and less on the ground by the ratio of the speeds.
     pub azimuth_resolution: f64,
     pub azimuth_window: RangeWindow,
+    /// Part `.0` of `.1` equal parts of the beam, counted from 0 in the order in which
+    /// they pass over a target; `(0, 1)` is all of it. Images from different parts show
+    /// the same ground at different times and angles. They coincide only if orbit,
+    /// timing, range and height are right.
+    pub look: (usize, usize),
     pub range_filter: RangeFilter,
     /// Added to the slant range of the product, m. NISAR's calibration (`commonDelay`
     /// in RSLC products) refers to a pulse that starts with the *first sample* of the
@@ -204,6 +210,7 @@ impl Settings {
             centroid,
             azimuth_resolution: NISAR_AZIMUTH_RESOLUTION,
             azimuth_window: RangeWindow::Rectangular,
+            look: (0, 1),
             range_filter: RangeFilter::Kaiser(NISAR_RANGE_KAISER),
             range_delay: None,
             troposphere: true,
@@ -464,9 +471,17 @@ impl<'a> Focuser<'a> {
         SPEED_OF_LIGHT / self.channel.centre_frequency()
     }
 
-    /// Full width of the processed beam, as a difference of sines.
+    /// Full width of the processed beam or the chosen part of it, as a difference of sines.
     fn beam_width(&self) -> f64 {
-        self.wavelength() / (2.0 * self.settings.azimuth_resolution)
+        let whole = self.wavelength() / (2.0 * self.settings.azimuth_resolution);
+        whole / self.settings.look.1 as f64
+    }
+
+    /// Middle of the chosen part of the beam minus that of the whole, as a sine.
+    fn look_offset(&self) -> f64 {
+        let (look, looks) = self.settings.look;
+        // The sine decreases as the platform moves on.
+        (0.5 * (looks as f64 - 1.0) - look as f64) * self.beam_width()
     }
 
     /// Sine of the angle at which the beam sees `x`, and when it does.
@@ -493,7 +508,7 @@ impl<'a> Focuser<'a> {
                     let u = line_of_sight * (1.0 / range);
                     u.dot(state.velocity) / speed + boresight.sin() - u.dot(axis)
                 }
-            };
+            } + self.look_offset();
             time = time_at_sine(self.orbit, x, sine, time)?;
         }
         Ok((sine, time))
@@ -658,9 +673,13 @@ impl<'a> Focuser<'a> {
         Ok(clip(index(near) - margin)..clip(index(far) + margin + self.replica_len()? as f64))
     }
 
-    fn replica_len(&self) -> Result<usize> {
+    fn replica(&self) -> Result<Replica> {
         let chirp = self.channel.chirp()?;
-        Ok(chirp.replica(self.channel.sample_rate()).samples.len())
+        Ok(chirp.nisar_replica(self.channel.sample_rate()))
+    }
+
+    fn replica_len(&self) -> Result<usize> {
+        Ok(self.replica()?.samples.len())
     }
 
     /// Does everything for a block up to the back-projection: finds the pulses and
@@ -818,7 +837,7 @@ impl<'a> Focuser<'a> {
     /// the filter divides by the energy of the replica, so its root is made up for.
     fn radiometric_gain(&self, calibration: &ChannelCalibration) -> Result<Complex64> {
         let chirp = self.channel.chirp()?;
-        let replica = chirp.replica(self.channel.sample_rate());
+        let replica = self.replica()?;
         // Any other filter is taken to have the same effect on extended targets.
         let beta = match self.settings.range_filter {
             RangeFilter::Kaiser(beta) => beta,
@@ -841,9 +860,10 @@ impl<'a> Focuser<'a> {
         match self.settings.range_delay {
             Some(delay) => nominal + delay,
             None => {
-                let half = 0.5 * self.channel.chirp_duration();
-                let whole = (half * self.channel.sample_rate() * (1.0 + 1e-9)).floor();
-                let late = half - whole / self.channel.sample_rate();
+                let (duration, rate) = (self.channel.chirp_duration(), self.channel.sample_rate());
+                let half = nisar_half_length(duration, rate) as f64;
+                // Of the first sample of the replica, after the start of the pulse.
+                let late = 0.5 * duration - half / rate;
                 nominal - 0.5 * SPEED_OF_LIGHT * late
             }
         }
@@ -918,7 +938,7 @@ impl<'a> Focuser<'a> {
 
     /// The range compression of the raw samples in `window`.
     fn compressor(&self, window: Range<usize>) -> Result<Compressor> {
-        let replica = self.channel.chirp()?.replica(self.channel.sample_rate());
+        let replica = self.replica()?;
         let receive = self.channel.receive_window(window.start, window.len());
         let spectral = |shape| {
             Some(SpectralWindow {

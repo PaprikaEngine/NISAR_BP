@@ -1,9 +1,9 @@
 # NISAR L0B (RRSD) products
 
 What `src/l0b.rs` assumes about the format, where each item comes from, and what
-real data need beyond it. Besides simulated products by JPL, one real product has
-been read, focused and compared with the official image: see "Checks" and
-[real-data.md](real-data.md).
+real data need beyond it. Besides simulated products by JPL, two real products have
+been read and focused, and one of them compared with the official image: see "Checks",
+[real-data.md](real-data.md) and [tokyo.md](tokyo.md).
 
 ## Use
 
@@ -74,10 +74,10 @@ complex `f32` and `f16` without a table; so does this one.
 
 The down-conversion refers to the opening of the receive window, so the phase
 jumps whenever the window moves, about every 10 s. `basebandPhaseCorrection`
-removes this. **It is absent from the files T**, and constant in the real file, whose
-window never moves, so its effect has only been tested with files written by this
-project. If a real file lacks it, apertures that span such a
-change will be degraded.
+removes this. **It is absent from the files T**. In the second real file the window moves seven
+times. Where it does so within an aperture, targets are sharp with the correction and
+double without ([tokyo.md](tokyo.md#where-the-receive-window-moves)). If a real file lacks it,
+apertures that span such a change will be degraded.
 
 ### Range
 
@@ -112,6 +112,10 @@ not used: in two of four files T it agrees with that chirp (correlation above
 2 MHz lower, although the echoes are not in the one that can be read. `l0b_info`
 compares them, and prints the mean frequency of the echoes, which should be small.
 
+Its length matters, as range delays count from its first sample: `floor(fs T + 1)`, rounded up to
+an odd number, in I and in both real files (495, 1571 and 27 samples). Use
+`Chirp::nisar_replica`; `Chirp::replica` can be two samples shorter.
+
 ## Checks
 
 `tests/l0b.rs` writes files and reads them back, up to the focused target. Writer
@@ -137,11 +141,14 @@ Peculiar to it:
 - `chirpWaveform` equals the analytic chirp, sampled symmetrically about its middle.
 - `orbitType` is `FOE`, a forecast, 20 m off along track.
 
+A second real file (cycle 37, December 2026; 40 + 5 MHz, HH and HV, 76 s) has the same layout, item
+by item. It has no pulses with `calType` 255. The receive window moves every 10 s; `slantRange` stays
+the same for all pulses, and the valid samples begin elsewhere.
+
 ## Not confirmed
 
-- `basebandPhaseCorrection` where the receive window moves, `pulseHasValidSamples`
-  other than true, and `isReceiveOnly` other than false, in a file not written here. For `pulseHasValidSamples`, booleans and 8-bit integers are
-  accepted.
+- `pulseHasValidSamples` other than true, and `isReceiveOnly` other than false, in a file not
+  written here. For `pulseHasValidSamples`, booleans and 8-bit integers are accepted.
 - `_FillValue` on the samples. I `share/nisar/examples/alos_to_nisar_l0b.py` writes
   one; the reader ignores it. `l0b_info` shows it.
 - Dual-band and quad-polarised products; none was available.

@@ -47,7 +47,9 @@ an image. `--backend vulkan` uses a GPU.
   to be asked for with `--rfi on`. Phase and scale of `--ext-cal` are applied only
   together with the pattern, as isce3's files assume; the delay always is.
 - All corrections are applied to the echoes, before back-projection, or are a factor for
-  each pixel afterwards. They are the same for both backends, and for any division into blocks.
+  each pixel afterwards. They are the same for both backends, and for any division into blocks,
+  except that echoes are looked up with one atmospheric delay per block
+  ([tokyo.md](tokyo.md#gpu-blocks-and-interpolation)).
 
 Changed since the first version:
 
@@ -333,7 +335,8 @@ samples. At near range it does not show in the image; in the last 256 fully reco
 samples of A the coherence is lower than elsewhere (0.94 HH, 0.95 HV), which may or may not
 be this.
 
-Strong targets are not harmed: see "Impulse response", the ships in particular.
+Strong targets are not harmed here: see "Impulse response", the ships in particular. Much
+stronger ones are, see [tokyo.md](tokyo.md#interference).
 
 ## Coverage
 
@@ -384,8 +387,8 @@ Not verified:
 - **Absolute position and radiometry**, and point responses on corner reflectors. All
   calibration values are taken over from NISAR.
 - VV and VH, which this acquisition does not have.
-- Changes of the receive window or pulse mode within an aperture; right-looking or
-  descending passes; bandwidths of 40 and 80 MHz; other acquisitions.
+- Changes of the pulse mode within an aperture; right-looking or descending passes; a bandwidth of
+  80 MHz. [tokyo.md](tokyo.md) covers 40 MHz and moves of the receive window, without an RSLC.
 - Terrain of high relief. The island is low.
 
 Missing for a full product:

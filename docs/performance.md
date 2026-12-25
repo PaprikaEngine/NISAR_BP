@@ -205,7 +205,8 @@ rms above -20 dB:
 
 At most it is 1.9e-3 rad and 2.0e-3 with all. That is still seven times better than 32 taps, and
 far below the differences from the RSLC. That the steps are the cause was not shown, only that
-it is the pattern or the calibration.
+it is the pattern or the calibration. At 40 MHz it is 6e-4 rms with all and 4e-6 without them; speed is
+the same as here ([tokyo.md](tokyo.md#speed-and-memory)).
 
 ## Large images
 

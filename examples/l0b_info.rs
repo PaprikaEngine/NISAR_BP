@@ -184,9 +184,19 @@ fn describe_waveform(c: &Channel, waveform: &[Complex32]) -> String {
         centre_of_spectrum([waveform].into_iter(), fs) / 1e6
     );
     if let Ok(chirp) = c.chirp() {
+        let replica = chirp.nisar_replica(fs).samples;
+        let same = replica.len() == waveform.len();
+        if !same {
+            text += &format!(", the replica has {}", replica.len());
+        }
         let (mut product, mut a, mut b) = (Complex64::ZERO, 0.0, 0.0);
         for (k, &w) in waveform.iter().enumerate() {
-            let p = chirp.value((k as f64 - 0.5 * (waveform.len() - 1) as f64) / fs);
+            // The replica can reach a little beyond the pulse, where the chirp is 0.
+            let p = if same {
+                replica[k]
+            } else {
+                chirp.value((k as f64 - 0.5 * (waveform.len() - 1) as f64) / fs)
+            };
             product += widen(w) * p.conj();
             a += p.norm_sqr();
             b += widen(w).norm_sqr();

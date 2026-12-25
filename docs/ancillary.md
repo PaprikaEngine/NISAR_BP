@@ -39,7 +39,8 @@ Details that are easy to get wrong:
 
 - **Overrides in `EXT_CAL`** (`Override 20 MHz`) are chosen by the bandwidth of the
   channel. An entry that is there replaces the default one; the rest stays. At 20 MHz
-  only the common delay changes, from -57.125 to -53.240 m.
+  only the common delay changes, from -57.125 to -53.240 m. There is none for 40 MHz, so the
+  default applies, as in isce3.
 - **The delay refers to the start of the transmitted pulse**, as in isce3; see
   [real-data.md](real-data.md).
 - **`Differential Phase` is subtracted**: the image is multiplied by `exp(-j phase)`.

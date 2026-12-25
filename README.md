@@ -19,6 +19,8 @@ Back-projection processing for NISAR, written in Rust with Vulkan (ash).
   Removes interference and the calibration tone, if asked to. On one acquisition the
   complex image agrees with the official RSLC product to 0.02 m, 0.01 rad and 0.2 dB, with
   a coherence of 0.98 over the sea and 0.99 over land: [docs/real-data.md](docs/real-data.md).
+  A second one, of Tokyo at 40 MHz, focuses to the theoretical resolution; there was no RSLC to
+  compare it with: [docs/tokyo.md](docs/tokyo.md).
 - Measures the position error of surveyed corner reflectors. No product with any was
   available yet.
 - Impulse-response analysis: peak position, -3 dB width, PSLR and ISLR along
@@ -58,8 +60,11 @@ cargo run --release --features hdf5 -- reflectors --image patch --rslc RSLC.h5 \
     --csv CORNER_REFLECTORS.csv                         # position errors
 ```
 
+`--radar-box <UTC>,<slant range>,<lines>,<samples>` is a radar grid without an RSLC, and
+`--look 1/2` uses half of the beam.
 Without the calibration files and `--rfi on`, the antenna pattern and interference stay in the
-image. `focus` writes block by block, shows the time left, and goes on with an unfinished
+image. `--rfi on` can also harm very bright targets and what is around them, see
+[docs/tokyo.md](docs/tokyo.md#interference). `focus` writes block by block, shows the time left, and goes on with an unfinished
 image if repeated with `--resume`. `--profile` shows where the time went.
 [docs/performance.md](docs/performance.md) has speeds and what limits them.
 

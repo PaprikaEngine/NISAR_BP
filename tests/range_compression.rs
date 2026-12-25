@@ -393,6 +393,56 @@ fn sampled_replica_with_another_time_reference() {
     assert_eq!(a.samples(), b.samples());
 }
 
+/// Replicas of the length of `chirpWaveform` in NISAR's products: 495, 1571 and 27
+/// samples in the modes of 20, 40 and 5 MHz. They give the same positions as others.
+#[test]
+fn replica_of_the_length_of_nisar_products() {
+    for (bandwidth, duration, rate, samples, same) in [
+        (20e6, 20.6e-6, 24e6, 495, true),
+        (40e6, 32.7e-6, 48e6, 1571, false),
+        (5e6, 4.4e-6, 6e6, 27, true),
+        (20e6, 25e-6, 24e6, 601, true),
+    ] {
+        let chirp = Chirp {
+            duration,
+            ..Chirp::new(bandwidth)
+        };
+        let (plain, replica) = (chirp.replica(rate), chirp.nisar_replica(rate));
+        assert_eq!(replica.samples.len(), samples);
+        assert_eq!(replica.start, -((samples / 2) as f64) / rate);
+        // Only the length differs, if anything.
+        assert_eq!(plain == replica, same);
+        let first = (samples - plain.samples.len()) / 2;
+        assert_eq!(
+            plain.samples,
+            replica.samples[first..][..plain.samples.len()]
+        );
+        assert!(
+            replica
+                .samples
+                .iter()
+                .all(|v| (v.norm() - 1.0).abs() < 1e-12)
+        );
+
+        let params = params(bandwidth);
+        let axis = RangeAxis {
+            start: 900e3 - 40.0 * SPEED_OF_LIGHT / (2.0 * rate),
+            spacing: SPEED_OF_LIGHT / (2.0 * rate),
+            len: 81,
+        };
+        let receive = ReceiveWindow::for_axis(&axis, &replica);
+        let trajectory = Trajectory::new(vec![0.0], vec![Vec3::ZERO]);
+        let target = PointTarget::unit(Vec3::new(0.0, 900e3, 0.0));
+        let raw = simulate_raw(&trajectory, &[target], receive, &raw_config(&params, chirp));
+        let compressed = compress(&raw, &replica, None).data;
+        let peak = (0..81).max_by(|&a, &b| {
+            let level = |i: usize| compressed.samples()[i].norm();
+            level(a).total_cmp(&level(b))
+        });
+        assert_eq!(peak, Some(40));
+    }
+}
+
 /// Only lags with the whole replica inside the window are output.
 #[test]
 fn output_covers_only_fully_compressed_lags() {

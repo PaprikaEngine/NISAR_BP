@@ -23,7 +23,7 @@ use nisar_bp::{
     dem::{Raster, Terrain},
     focus::{
         Backend, Balance, Centroid, EchoCache, FocusError, Focuser, GeographicGrid, Grid,
-        NISAR_BORESIGHT, Prepared, RangeFilter, Settings,
+        NISAR_BORESIGHT, NISAR_LINE_FREQUENCY, Prepared, RangeFilter, Settings,
     },
     geolocation::{Attitude, ConstantHeight, LookSide, locate_zero_doppler},
     geometry::{SPEED_OF_LIGHT, Timing},
@@ -74,6 +74,8 @@ focus options (real data; needs the feature hdf5):
                               given, else from the attitude in the L0B product)
   --azimuth-resolution <m>    sets the processed beam (default: 6, as RSLC)
   --azimuth-window rect|hamming|hann   (default: rect, as RSLC)
+  --look <i>/<n>              only this one, from 1, of n equal parts of the beam, in
+                              the order they see a target (default: 1/1)
   --range-window kaiser[:<beta>]|none|rect|hamming|hann
                               kaiser tapers the replica in time (default:
                               kaiser:1.6, as RSLC), the others the spectrum
@@ -221,6 +223,41 @@ fn geographic_grid(limits: [f64; 4], spacing: (f64, f64)) -> Option<GeographicGr
     })
 }
 
+/// The grid `<UTC>,<slant range>,<lines>,<samples>`, with the line interval of RSLC
+/// products and the given spacing in range.
+fn radar_box(text: &str, epoch: UtcTime, range_spacing: f64) -> Option<RadarGrid> {
+    let parts: Vec<&str> = text.split(',').collect();
+    let &[start, range, lines, samples] = &parts[..] else {
+        return None;
+    };
+    let near_range: f64 = range.parse().ok()?;
+    let (lines, samples): (usize, usize) = (lines.parse().ok()?, samples.parse().ok()?);
+    let sound = near_range.is_finite() && near_range > 0.0 && lines > 0 && samples > 0;
+    sound.then_some(RadarGrid {
+        first_time: start.parse::<UtcTime>().ok()?.seconds_since(epoch),
+        line_interval: 1.0 / NISAR_LINE_FREQUENCY,
+        lines,
+        near_range,
+        range_spacing,
+        samples,
+    })
+}
+
+fn describe_radar_grid(description: &mut Description, g: &RadarGrid) {
+    description.set(
+        "grid",
+        "radar, zero-Doppler time by slant range, as the RSLC",
+    );
+    description.set("first_time", format!("{:.9}", g.first_time));
+    description.set("line_interval", g.line_interval);
+    description.set("near_range", format!("{:.6}", g.near_range));
+    description.set("range_spacing", g.range_spacing);
+    description.set(
+        "phase",
+        "as in RSLC: -4 pi r / wavelength, r that of the grid",
+    );
+}
+
 pub fn focus(args: &[&str]) -> Result<()> {
     let args = Arguments::new(
         args,
@@ -230,6 +267,8 @@ pub fn focus(args: &[&str]) -> Result<()> {
             "--channel",
             "--box",
             "--spacing",
+            "--radar-box",
+            "--look",
             "--radar-grid",
             "--rslc",
             "--orbit",
@@ -356,6 +395,15 @@ pub fn focus(args: &[&str]) -> Result<()> {
     if let Some(name) = args.get("--azimuth-window") {
         settings.azimuth_window = window(name).ok_or_else(|| invalid("--azimuth-window", name))?;
     }
+    if let Some(text) = args.get("--look") {
+        let parts = text.split_once('/');
+        let parts = parts.and_then(|(i, n)| Some((i.parse().ok()?, n.parse().ok()?)));
+        let (look, looks): (usize, usize) = parts.ok_or_else(|| invalid("--look", text))?;
+        if !(1..=looks).contains(&look) || looks > 16 {
+            return Err(invalid("--look", text));
+        }
+        settings.look = (look - 1, looks);
+    }
     let range_window = args.get("--range-window").unwrap_or("kaiser");
     let equalise = args.get("--equalise").is_some();
     settings.range_filter = match (range_window, window(range_window)) {
@@ -445,8 +493,9 @@ pub fn focus(args: &[&str]) -> Result<()> {
     let mut description = Description::default();
     // The deramping of the RSLC, as wavelength, for radar grids.
     let mut deramp = None;
-    let grid = match (args.get("--box"), args.get("--radar-grid")) {
-        (Some(limits), None) => {
+    let grids = ["--box", "--radar-grid", "--radar-box"];
+    let grid = match grids.map(|name| args.get(name)) {
+        [Some(limits), None, None] => {
             let spacing = args.get("--spacing").unwrap_or("0.0001");
             let bad = || invalid("--spacing", spacing);
             let pair = numbers::<1>(spacing).map(|[d]| (d, d));
@@ -462,7 +511,7 @@ pub fn focus(args: &[&str]) -> Result<()> {
             description.set("phase", "of the scatterer; that of the range is removed");
             Grid::Geographic(g)
         }
-        (None, Some(text)) => {
+        [None, Some(text), None] => {
             let rslc = rslc.as_ref().ok_or_else(|| needs_rslc("--radar-grid"))?;
             let whole = rslc.grid(id.frequency, epoch)?;
             let parts = text.split_once(',');
@@ -478,24 +527,20 @@ pub fn focus(args: &[&str]) -> Result<()> {
                 return Err(format!("the RSLC is centred on {image} Hz, not {raw} Hz").into());
             }
             let g = whole.window(lines.clone(), samples.clone());
-            description.set(
-                "grid",
-                "radar, zero-Doppler time by slant range, as the RSLC",
-            );
             description.set("first_line", lines.start);
             description.set("first_sample", samples.start);
-            description.set("first_time", format!("{:.9}", g.first_time));
-            description.set("line_interval", g.line_interval);
-            description.set("near_range", format!("{:.6}", g.near_range));
-            description.set("range_spacing", g.range_spacing);
-            description.set(
-                "phase",
-                "as in RSLC: -4 pi r / wavelength, r that of the grid",
-            );
+            describe_radar_grid(&mut description, &g);
             deramp = Some((g, SPEED_OF_LIGHT / image));
             Grid::Radar(g)
         }
-        _ => return Err("either --box or --radar-grid is required".into()),
+        [None, None, Some(text)] => {
+            let g = radar_box(text, epoch, SPEED_OF_LIGHT / (2.0 * channel.sample_rate()))
+                .ok_or_else(|| invalid("--radar-box", text))?;
+            describe_radar_grid(&mut description, &g);
+            deramp = Some((g, SPEED_OF_LIGHT / channel.centre_frequency()));
+            Grid::Radar(g)
+        }
+        _ => return Err("one of --box, --radar-grid and --radar-box is required".into()),
     };
     let (rows, columns) = grid.shape();
     if rows.checked_mul(columns).is_none_or(|n| n > MOST_PIXELS) {
@@ -540,6 +585,8 @@ pub fn focus(args: &[&str]) -> Result<()> {
     description.set("orbit", orbit_source);
     description.set("doppler", doppler_source);
     description.set("azimuth_resolution", settings.azimuth_resolution);
+    let (look, looks) = settings.look;
+    description.set("look", format!("{}/{looks}", look + 1));
     description.set("azimuth_window", format!("{:?}", settings.azimuth_window));
     description.set("range_filter", format!("{:?}", settings.range_filter));
     let delay = settings.range_delay;
@@ -589,7 +636,8 @@ pub fn focus(args: &[&str]) -> Result<()> {
     let mut task = description.clone();
     task.set("block", block);
     task.set("backend", args.get("--backend").unwrap_or("cpu"));
-    task.set("limits", args.get("--box").unwrap_or_default());
+    let limits = args.get("--box").or(args.get("--radar-box"));
+    task.set("limits", limits.unwrap_or_default());
     let mut writer = ProductWriter::new(
         &output,
         (rows, columns),
@@ -1050,6 +1098,9 @@ fn compare_images(image: &Product, reference: &Product) -> Result<()> {
         "first_line",
         "first_sample",
         "first_latitude",
+        "first_longitude",
+        "first_time",
+        "near_range",
     ] {
         let (a, b) = (image.description.get(key), reference.description.get(key));
         if a != b {
@@ -1057,6 +1108,8 @@ fn compare_images(image: &Product, reference: &Product) -> Result<()> {
         }
     }
     let differing = [
+        "channel",
+        "look",
         "interpolation",
         "backend",
         "block",
@@ -1337,6 +1390,27 @@ pub fn reflectors(args: &[&str]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radar_boxes() {
+        let epoch: UtcTime = "2026-12-08T00:00:00".parse().unwrap();
+        let grid = radar_box("2026-12-08T19:56:47.5,904500,1536,3072", epoch, 3.0).unwrap();
+        assert!((grid.first_time - 71_807.5).abs() < 1e-9);
+        assert_eq!((grid.near_range, grid.range_spacing), (904_500.0, 3.0));
+        assert_eq!((grid.lines, grid.samples), (1536, 3072));
+        assert_eq!(grid.line_interval, 1.0 / 1520.0);
+        for bad in [
+            "",
+            "2026-12-08T19:56:47.5,904500,1536",
+            "2026-12-08T19:56:47.5,904500,1536,3072,1",
+            "yesterday,904500,1536,3072",
+            "2026-12-08T19:56:47.5,-904500,1536,3072",
+            "2026-12-08T19:56:47.5,NaN,1536,3072",
+            "2026-12-08T19:56:47.5,904500,0,3072",
+        ] {
+            assert!(radar_box(bad, epoch, 3.0).is_none(), "{bad}");
+        }
+    }
 
     #[test]
     fn notes_survive_the_progress_file() {

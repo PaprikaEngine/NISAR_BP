@@ -323,6 +323,15 @@ fn scene(n: usize, direction: ChirpDirection, encoding: Encoding) -> Scene {
 }
 
 fn scene_with(n: usize, direction: ChirpDirection, encoding: Encoding, timing: Timing) -> Scene {
+    let chirp = Chirp {
+        direction,
+        ..Chirp::new(RadarParams::default().range_bandwidth)
+    };
+    scene_of(n, chirp, encoding, timing)
+}
+
+/// `chirp` has to have the default bandwidth.
+fn scene_of(n: usize, chirp: Chirp, encoding: Encoding, timing: Timing) -> Scene {
     let params = RadarParams::default();
     let ground = ground(params.look_angle);
     let mut time = MIDDLE - 0.5 * n as f64 / params.prf;
@@ -352,10 +361,6 @@ fn scene_with(n: usize, direction: ChirpDirection, encoding: Encoding, timing: T
     let margin = SincInterpolator::default().taps() + 16;
     let spacing = params.range_spacing();
     let axis = RangeAxis::covering(trajectory.positions(), &ends, spacing, margin);
-    let chirp = Chirp {
-        direction,
-        ..Chirp::new(bandwidth)
-    };
     let sample_rate = SPEED_OF_LIGHT / (2.0 * spacing);
     let window = ReceiveWindow::for_axis(&axis, &chirp.replica(sample_rate));
     let config = RawSimConfig {
@@ -909,6 +914,80 @@ fn focuser_end_to_end() {
     for x in far {
         let block = focuser.focus(&Backend::Cpu, &[x]).unwrap();
         assert_eq!((block.coverage[0], block.image[0].norm()), (0.0, 0.0));
+    }
+}
+
+/// A pulse whose length in samples is rounded *up* to an odd number, as in NISAR's
+/// 40 MHz mode: range delays refer to the first sample of a replica that is longer than
+/// the pulse. And the two halves of the beam see the target at the same place.
+#[test]
+fn replica_longer_than_the_pulse_and_looks() {
+    let chirp = Chirp {
+        duration: 24.98e-6,
+        ..Chirp::new(RadarParams::default().range_bandwidth)
+    };
+    let scene = scene_of(PULSES, chirp, Encoding::Single, Timing::LightTime);
+    let path = write(&scene.product, "rounding");
+    let file = L0bFile::open(path.as_ref()).unwrap();
+    let channel = file.channel(HV).unwrap();
+    let rate = channel.sample_rate();
+    assert!((chirp.duration * rate - 599.52).abs() < 1e-6);
+    // The replica has 601 samples and starts so much before the pulse, in range.
+    let early = 0.5 * SPEED_OF_LIGHT * (300.0 / rate - 0.5 * chirp.duration);
+    assert!(early > 1.0);
+
+    let orbit = file.orbit(channel.epoch()).unwrap();
+    let target = scene.ground.point(TARGET.0, TARGET.1);
+    let height = ConstantHeight(WGS84.to_geodetic(target).height);
+    let time = time_at_sine(&orbit, target, 0.0, MIDDLE).unwrap();
+    let range = orbit.state(time).unwrap().position.distance(target);
+    const HALF: usize = 3;
+    const SIZE: usize = 2 * HALF + 1;
+    let (interval, spacing) = (3e-4, 1.5);
+    let grid = Grid::Radar(RadarGrid {
+        first_time: time - HALF as f64 * interval,
+        line_interval: interval,
+        lines: SIZE,
+        near_range: range - HALF as f64 * spacing,
+        range_spacing: spacing,
+        samples: SIZE,
+    });
+    let side = file.look_side().unwrap();
+    let all = (0..SIZE, 0..SIZE);
+    let pixels = grid.pixels(all, &orbit, side, &height).unwrap();
+    for (range_delay, look, displaced) in [
+        (None, (0, 1), 0.0),
+        (Some(early), (0, 1), 0.0),
+        (Some(0.0), (0, 1), -early),
+        (None, (0, 2), 0.0),
+        (None, (1, 2), 0.0),
+    ] {
+        let settings = Settings {
+            azimuth_resolution: 9.0,
+            range_filter: RangeFilter::Kaiser(0.0),
+            troposphere: false,
+            range_delay,
+            look,
+            ..Settings::nisar(Centroid::Doppler(0.0))
+        };
+        let focuser = Focuser::new(&channel, &orbit, settings).unwrap();
+        let block = focuser.focus(&Backend::Cpu, &pixels).unwrap();
+        let at = |row: usize, column: usize| block.image[row * SIZE + column].norm();
+        let vertex = |a: f64, b: f64, c: f64| 0.5 * (a - c) / (a - 2.0 * b + c);
+        let level = |&a: &usize, &b: &usize| at(HALF, a).total_cmp(&at(HALF, b));
+        let c = (1..SIZE - 1).max_by(level).unwrap();
+        let row = vertex(at(HALF - 1, c), at(HALF, c), at(HALF + 1, c));
+        let column = vertex(at(HALF, c - 1), at(HALF, c), at(HALF, c + 1));
+        let off = (c as f64 - HALF as f64 + column) * spacing;
+        println!(
+            "delay {range_delay:?}, look {look:?}: off by {row:+.3} lines, {off:+.3} m; Doppler {:.1} Hz",
+            block.doppler
+        );
+        assert!(row.abs() < 0.03, "{row}");
+        assert!((off - displaced).abs() < 0.05, "{off} {displaced}");
+        // The first look is ahead of the platform.
+        assert_eq!(block.doppler > 50.0, look == (0, 2));
+        assert_eq!(block.doppler < -50.0, look == (1, 2));
     }
 }
 

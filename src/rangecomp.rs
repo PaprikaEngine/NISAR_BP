@@ -139,6 +139,32 @@ impl Chirp {
             sample_rate,
         }
     }
+
+    /// Like [`Self::replica`], but with the number of samples that the pulse has in
+    /// NISAR's products (`chirpWaveform`) and in isce3 (`formLinearChirp`): its length
+    /// in samples, rounded to an odd number. The ends may therefore lie up to half a
+    /// sample outside the pulse, where the sweep goes on.
+    ///
+    /// NISAR's range delays refer to the first of these samples, so one sample more or
+    /// less on either side moves an image by a whole one.
+    pub fn nisar_replica(&self, sample_rate: f64) -> Replica {
+        let half = nisar_half_length(self.duration, sample_rate) as i64;
+        let sample = |k: i64| {
+            let t = k as f64 / sample_rate;
+            Complex64::cis(PI * self.rate() * t * t)
+        };
+        Replica {
+            samples: (-half..=half).map(sample).collect(),
+            start: -half as f64 / sample_rate,
+            sample_rate,
+        }
+    }
+}
+
+/// Samples on either side of the middle one in [`Chirp::nisar_replica`].
+pub(crate) fn nisar_half_length(duration: f64, sample_rate: f64) -> usize {
+    let samples = duration * sample_rate * (1.0 + 1e-9);
+    (samples + 1.0).floor() as usize / 2
 }
 
 /// Sampled reference pulse, at baseband.
