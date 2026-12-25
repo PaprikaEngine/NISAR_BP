@@ -23,10 +23,12 @@ Back-projection processing for NISAR, written in Rust with Vulkan (ash).
 - Fills the gaps that transmitted pulses cut into the echoes, and makes the varying pulse intervals
   regular, with the estimator of the official processor (`src/regrid.rs`): [docs/gaps.md](docs/gaps.md).
 - Predicts which surveyed corner reflectors an L0B product has, focuses a patch around each, and measures
-  its position, response and cross-section. On 13 at Rosamond, California, at 40 MHz the images are 0.18 m
-  off along the track and 1.67 m in slant range, of which the ionosphere explains about 2 m
-  (uncertain by 0.5 m). The 5 MHz band is off by 5.5 m, partly unexplained:
+  its position, response and cross-section. On 13 at Rosamond, California, at 40 MHz the images are 0.17 m
+  off along the track and 1.67 m in slant range; with the ionosphere (from a forecast map, uncertain by
+  some 0.5 m) and the tide of the solid Earth corrected, -0.12 m in range. The 5 MHz band is off by 5.6 m, partly unexplained:
   [docs/reflectors.md](docs/reflectors.md).
+- Corrects the delay in the ionosphere, on request, with NISAR's own TEC files as isce3 does, or
+  with global maps: [docs/ionosphere.md](docs/ionosphere.md).
 - Impulse-response analysis: peak position, -3 dB width, PSLR and ISLR along
   both ground axes. `src/analysis.rs` defines them.
 

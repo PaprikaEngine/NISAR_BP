@@ -17,6 +17,13 @@
 //! ([`crate::bp_cpu::backproject_corrected`]). The beam, too, is that of each pixel. So
 //! images do not depend on their division into blocks.
 //!
+//! The ionosphere ([`Settings::ionosphere`], off by default as in RSLC products) delays the
+//! envelope in the same way, but advances the carrier. The echo is looked up where the
+//! envelope is, and at the time along the track to which the slope of the advance has moved
+//! it. The advance itself, `+4π Δ / λ`, is **left in the phase of the image**, as in NISAR's
+//! geocoded products: they, too, take a pixel from its displaced place in the RSLC and remove
+//! the phase of the geometric range only. See `docs/ionosphere.md`.
+//!
 //! # Weights of the pulses
 //!
 //! The image is an integral over the aperture, of which the pulses are samples. With
@@ -68,6 +75,7 @@ use crate::{
     },
     geometry::{SPEED_OF_LIGHT, Timing, Trajectory, Vec3},
     interp::{Interpolation, SincInterpolator},
+    ionosphere::Ionosphere,
     l0b::{Channel, L0bError, RawBlock, ReadOptions, complement},
     orbit::{DenseOrbit, Ephemeris, Geodetic, Orbit, OrbitError, StateVector, WGS84},
     pointing::Geometry,
@@ -201,6 +209,8 @@ pub struct Settings {
     pub range_delay: Option<f64>,
     /// Allow for the delay of the dry atmosphere.
     pub troposphere: bool,
+    /// Allow for the ionosphere. RSLC products do not.
+    pub ionosphere: Option<Arc<Ionosphere>>,
     pub timing: Timing,
     pub balance: Balance,
     pub interpolation: Interpolation,
@@ -225,6 +235,7 @@ impl Settings {
             range_filter: RangeFilter::Kaiser(NISAR_RANGE_KAISER),
             range_delay: None,
             troposphere: true,
+            ionosphere: None,
             timing: Timing::LightTime,
             balance: Balance::default(),
             interpolation: Interpolation::DEFAULT,
@@ -573,7 +584,8 @@ impl<'a> Focuser<'a> {
         let (sine, time) = self.beam_centre(x)?;
         let (start, end) = self.aperture(x, (sine, time))?;
         // As for a pixel that is focused.
-        let delays = self.delays(&[x], &self.antennas(&[(start, end)])?);
+        let (_, ionosphere) = self.through_ionosphere(vec![x])?;
+        let delays = self.delays(&[x], &self.antennas(&[(start, end)])?, &ionosphere);
         let delay = delays.first().copied().unwrap_or(0.0);
         Ok(Pass {
             time,
@@ -604,9 +616,11 @@ impl<'a> Focuser<'a> {
         let Some(&middle) = pixels.get(pixels.len() / 2) else {
             return Ok((0..0, 0..0));
         };
+        let (moved, ionosphere) = self.through_ionosphere(pixels.to_vec())?;
+        let pixels = &moved[..];
         let beams = self.beams(pixels, self.beam_centre(middle)?)?;
         let apertures = self.apertures(pixels, &beams)?;
-        let delays = self.delays(pixels, &self.antennas(&apertures)?);
+        let delays = self.delays(pixels, &self.antennas(&apertures)?, &ionosphere);
         let samples = self.samples(pixels, &apertures, &delays)?;
         Ok((samples, self.pulses(&apertures)))
     }
@@ -712,15 +726,67 @@ impl<'a> Focuser<'a> {
         apertures.par_iter().map(middle).collect()
     }
 
-    /// Delay of the atmosphere for each pixel, seen from `antennas`, m; empty without.
-    fn delays(&self, pixels: &[Vec3], antennas: &[StateVector]) -> Vec<f64> {
+    /// Delay of the atmosphere for each pixel, seen from `antennas`, m; empty without. That
+    /// of the `ionosphere`, if not empty, is added.
+    fn delays(&self, pixels: &[Vec3], antennas: &[StateVector], ionosphere: &[f64]) -> Vec<f64> {
         if !self.settings.troposphere {
-            return Vec::new();
+            return ionosphere.to_vec();
         }
         let pairs = pixels.par_iter().zip(antennas);
-        pairs
+        let mut delays: Vec<f64> = pairs
             .map(|(&x, a)| dry_troposphere(a.position, x))
-            .collect()
+            .collect();
+        for (delay, more) in delays.iter_mut().zip(ionosphere) {
+            *delay += more;
+        }
+        delays
+    }
+
+    /// What the ionosphere does to the image of `x`: delay in range, m, and in the time along
+    /// the track, s. `None` if it is not corrected for.
+    pub fn ionosphere(&self, x: Vec3) -> Result<Option<(f64, f64)>> {
+        let Some(ionosphere) = &self.settings.ionosphere else {
+            return Ok(None);
+        };
+        let time = time_at_sine(self.orbit, x, 0.0, self.recorded.0)?;
+        self.ionosphere_at(ionosphere, x, time).map(Some)
+    }
+
+    /// The same, for a pixel at zero Doppler at `time`.
+    fn ionosphere_at(&self, ionosphere: &Ionosphere, x: Vec3, time: f64) -> Result<(f64, f64)> {
+        let state = self.orbit.state(time)?;
+        let (profile, frequency) = (&ionosphere.profile, self.channel.centre_frequency());
+        let shift = if ionosphere.azimuth {
+            let range = state.position.distance(x);
+            profile.azimuth_shift(time, range, state.velocity.norm(), frequency)
+        } else {
+            0.0
+        };
+        Ok((profile.delay(time, state.position, x, frequency), shift))
+    }
+
+    /// Where along the track the echoes of `pixels` seem to come from, and their delay in
+    /// the ionosphere, m. The same pixels, and nothing, without a correction for it.
+    fn through_ionosphere(&self, pixels: Vec<Vec3>) -> Result<(Vec<Vec3>, Vec<f64>)> {
+        let Some(ionosphere) = &self.settings.ionosphere else {
+            return Ok((pixels, Vec::new()));
+        };
+        let Some(&middle) = pixels.get(pixels.len() / 2) else {
+            return Ok((pixels, Vec::new()));
+        };
+        let guess = time_at_sine(self.orbit, middle, 0.0, self.recorded.0)?;
+        let moved = pixels.into_par_iter().map(|x| {
+            let time = time_at_sine(self.orbit, x, 0.0, guess)?;
+            let (delay, shift) = self.ionosphere_at(ionosphere, x, time)?;
+            // Turned with the platform around the centre of the Earth, which keeps the range
+            // at zero Doppler: to 1 mm for a shift of 0.1 ms, 0.7 m.
+            let state = self.orbit.state(time)?;
+            let (p, v) = (state.position, state.velocity);
+            let turn = p.cross(v) * (1.0 / p.dot(p));
+            Ok((x + turn.cross(x) * shift, delay))
+        });
+        let moved: Vec<(Vec3, f64)> = moved.collect::<Result<_>>()?;
+        Ok(moved.into_iter().unzip())
     }
 
     /// Pulses during any of the apertures, with a few more on either side.
@@ -781,6 +847,8 @@ impl<'a> Focuser<'a> {
     /// [`Self::focus`].
     pub fn prepare(&self, cache: &mut EchoCache, pixels: Vec<Vec3>) -> Result<Prepared> {
         let mut profile = Profile::default();
+        let (pixels, ionosphere) =
+            profile.time("atmosphere", || self.through_ionosphere(pixels))?;
         let Some(&middle) = pixels.get(pixels.len() / 2) else {
             return Err(FocusError::Geometry("no pixels".into()));
         };
@@ -789,7 +857,9 @@ impl<'a> Focuser<'a> {
         let apertures = profile.time("apertures", || self.apertures(&pixels, &beams))?;
         let state = self.orbit.state(centre_time)?;
         let antennas = profile.time("apertures", || self.antennas(&apertures))?;
-        let delays = profile.time("atmosphere", || self.delays(&pixels, &antennas));
+        let delays = profile.time("atmosphere", || {
+            self.delays(&pixels, &antennas, &ionosphere)
+        });
         let coverage = profile.time("coverage", || {
             let delay = |i: usize| delays.get(i).copied().unwrap_or(0.0);
             (pixels.par_iter().zip(&apertures).enumerate())
@@ -834,9 +904,15 @@ impl<'a> Focuser<'a> {
         if times.len() < 4 {
             return Ok(prepared);
         }
-        let factors = block.profile.time("factors of the pixels", || {
+        let mut factors = block.profile.time("factors of the pixels", || {
             self.factors(pixels, &apertures, &antennas, &times)
         })?;
+        // The back-projection takes the delay for a longer way. That is right for where the
+        // echo is, but the phase of the ionosphere is to stay as it is.
+        let per_metre = -4.0 * std::f64::consts::PI / self.wavelength();
+        for (factor, delay) in factors.iter_mut().zip(&ionosphere) {
+            *factor *= Complex64::cis(per_metre * delay);
+        }
         let trajectory = block.profile.time("trajectory", || {
             Trajectory::from_path(times, |t| {
                 // Checked in `new`.

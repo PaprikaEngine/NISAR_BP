@@ -30,6 +30,7 @@ use nisar_bp::{
     geometry::{SPEED_OF_LIGHT, Timing, Trajectory, Vec3},
     grid::{GroundPatch, LocalFrame, Surface},
     interp::SincInterpolator,
+    ionosphere::{Ionosphere, Mapping, Profile, group_delay},
     l0b::{CalType, ChannelId, L0bError, L0bFile, LookSide, ReadOptions, SampleEncoding},
     orbit::{Orbit, StateVector, WGS84},
     params::RadarParams,
@@ -39,7 +40,7 @@ use nisar_bp::{
     rfi::{Cleaning, Pulses, ToneRank},
     rslc::{DopplerTable, RadarGrid, RslcFile},
     sim::{AzimuthPattern, PointTarget, RangeWindow},
-    survey::{Options, survey},
+    survey::{Options, survey, survey_with_tide},
     utc::UtcTime,
     vulkan::VulkanError,
 };
@@ -2121,5 +2122,234 @@ fn table_of_gaps() {
             db(grey / quiet),
             db(power(&sum) / power(&truth)),
         );
+    }
+}
+
+/// Echoes whose envelope is late and whose carrier is early, by an amount that changes along
+/// the track. With the correction the target is where it belongs, its phase stays advanced,
+/// both backends agree, and nothing changes as long as there is nothing to correct.
+#[test]
+fn ionosphere_end_to_end() {
+    let mut scene = scene_with(
+        PULSES,
+        ChirpDirection::Up,
+        Encoding::Single,
+        Timing::LightTime,
+    );
+    let target = scene.ground.point(TARGET.0, TARGET.1);
+    let p = &mut scene.product;
+    let (window, wavelength) = (*p.raw.window(), p.raw.wavelength());
+    let frequency = SPEED_OF_LIGHT / wavelength;
+    let positions = p.times.iter().map(|&t| state(t).position).collect();
+    let trajectory = Trajectory::new(p.times.clone(), positions);
+    // Slant content of 20 TECU, and its change, TECU/s.
+    const SLANT: f64 = 20.0;
+    const SLOPE: f64 = 0.2;
+    let zero_doppler = {
+        let orbit = Orbit::new(p.orbit.clone()).unwrap();
+        time_at_sine(&orbit, target, 0.0, MIDDLE).unwrap()
+    };
+    let delay_at = |time: f64| group_delay(SLANT + SLOPE * (time - zero_doppler), frequency);
+    let samples = (0..PULSES).flat_map(|n| {
+        let range = trajectory.two_way_range(n, target, Timing::LightTime);
+        let delay = delay_at(p.times[n]);
+        let late = 2.0 * (range + delay) / SPEED_OF_LIGHT;
+        let echo = Complex64::cis(-4.0 * PI * (range - delay) / wavelength);
+        let half = 0.5 * p.chirp.duration;
+        let chirp = p.chirp;
+        (0..window.len).map(move |i| {
+            let time = window.time(i) - late;
+            let inside = time.abs() <= half;
+            let v = if inside {
+                echo * chirp.value(time)
+            } else {
+                Complex64::ZERO
+            };
+            Complex32::new(v.re as f32, v.im as f32)
+        })
+    });
+    let samples: Vec<Complex32> = samples.collect();
+    p.raw = RawData::new(samples, window, wavelength);
+    let path = write(p, "ionosphere");
+    let file = L0bFile::open(path.as_ref()).unwrap();
+    let channel = file.channel(HV).unwrap();
+    let orbit = file.orbit(channel.epoch()).unwrap();
+
+    // The content of the correction is vertical, and changes along the swath.
+    let at_zero = orbit.state(zero_doppler).unwrap();
+    let factor = Mapping::Incidence.factor(at_zero.position, target);
+    let profile = |slant: f64, slope: f64| {
+        let sample = |i: i32| {
+            let time = 10.0 * f64::from(i);
+            let tecu = slant / factor + slope * time;
+            (zero_doppler + time, [(800e3, tecu), (1100e3, tecu)])
+        };
+        let samples: Vec<_> = (-3..=3).map(sample).collect();
+        Profile::new(&samples, Mapping::Incidence, "a test").unwrap()
+    };
+    let correction = |slant, slope, azimuth| {
+        let profile = profile(slant, slope);
+        Some(std::sync::Arc::new(Ionosphere { profile, azimuth }))
+    };
+    let settings = |ionosphere| Settings {
+        azimuth_resolution: 9.0,
+        range_filter: RangeFilter::Kaiser(0.0),
+        ionosphere,
+        troposphere: false,
+        ..Settings::nisar(Centroid::Doppler(0.0))
+    };
+    let range = at_zero.position.distance(target);
+    const HALF: usize = 12;
+    let size = 2 * HALF + 1;
+    let interval = 3e-4;
+    let grid = Grid::Radar(RadarGrid {
+        first_time: zero_doppler - HALF as f64 * interval,
+        line_interval: interval,
+        lines: size,
+        near_range: range - HALF as f64,
+        range_spacing: 1.0,
+        samples: size,
+    });
+    let height = ConstantHeight(WGS84.to_geodetic(target).height);
+    let whole = (0..size, 0..size);
+    let pixels = grid.pixels(whole, &orbit, file.look_side().unwrap(), &height);
+    let pixels = pixels.unwrap();
+    let focus = |ionosphere, backend: &Backend| {
+        let focuser = Focuser::new(&channel, &orbit, settings(ionosphere)).unwrap();
+        focuser.focus(backend, &pixels).unwrap().image
+    };
+    let speed = at_zero.velocity.norm() * target.norm() / at_zero.position.norm();
+    // Place of the peak, m along the track and in range, and the value there, about.
+    let peak = |image: &[Complex64]| {
+        let power = |i: &usize| image[*i].norm_sqr();
+        let best = (0..image.len())
+            .max_by(|a, b| power(a).total_cmp(&power(b)))
+            .unwrap();
+        let (row, column) = (best / size, best % size);
+        let vertex = |a: f64, b: f64, c: f64| 0.5 * (a - c) / (a - 2.0 * b + c);
+        let at = |r: usize, c: usize| image[r * size + c].norm();
+        let (r, c) = (row, column);
+        let rows = vertex(at(r - 1, c), at(r, c), at(r + 1, c)) + r as f64 - HALF as f64;
+        let columns = vertex(at(r, c - 1), at(r, c), at(r, c + 1)) + c as f64 - HALF as f64;
+        (rows * interval * speed, columns, image[HALF * size + HALF])
+    };
+
+    // The advance of the phase brings zero Doppler later by r dΔ/dt / (v v_ground).
+    let shift = range * group_delay(SLOPE, frequency) / at_zero.velocity.norm();
+    let plain = focus(None, &Backend::Cpu);
+    let (along, across, _) = peak(&plain);
+    println!("off: along {along:+.3} m ({shift:+.3} expected), range {across:+.3} m");
+    let delay = group_delay(SLANT, frequency);
+    assert!(shift > 2.0 && delay > 5.0);
+    assert!((along - shift).abs() < 0.05 * shift);
+    assert!((across - delay).abs() < 0.05);
+
+    // The slope as isce3 takes it, with the speed in orbit twice, is 10 % too small.
+    let slope = SLOPE * at_zero.velocity.norm() / speed;
+    let corrected = focus(correction(SLANT, slope, true), &Backend::Cpu);
+    let (along, across, value) = peak(&corrected);
+    let phase = value.arg();
+    let advance = Complex64::cis(4.0 * PI * delay / wavelength).arg();
+    println!("on: along {along:+.3} m, range {across:+.3} m, phase {phase:+.3} ({advance:+.3})");
+    assert!(along.abs() < 0.03 * shift && across.abs() < 0.03);
+    assert!((value * Complex64::cis(-advance)).arg().abs() < 0.03);
+    assert!((value.norm() - 1.0).abs() < 0.02);
+    // The part along the track by itself.
+    let (along, across, _) = peak(&focus(correction(SLANT, slope, false), &Backend::Cpu));
+    assert!((along - shift).abs() < 0.05 * shift && across.abs() < 0.03);
+
+    // Nothing there: as without.
+    let largest = |a: &[Complex64], b: &[Complex64]| {
+        let off = a.iter().zip(b).map(|(a, b)| (a - b).norm());
+        off.fold(0.0, f64::max)
+    };
+    let empty = focus(correction(0.0, 0.0, true), &Backend::Cpu);
+    assert_eq!(largest(&empty, &plain), 0.0);
+
+    match VulkanBackprojector::new(VulkanConfig::default()) {
+        Ok(vulkan) => {
+            let backend = Backend::Vulkan(Box::new(vulkan));
+            let device = focus(correction(SLANT, slope, true), &backend);
+            let off = largest(&device, &corrected);
+            println!("Vulkan against the CPU: {off:.1e}");
+            assert!(off < 1e-3);
+        }
+        Err(VulkanError::Unavailable(e)) => eprintln!("SKIPPED the Vulkan part: {e}"),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// With the tide in the prediction the errors change by the tide that is reported, and
+/// nothing else does.
+#[test]
+fn the_tide_is_added_to_the_prediction() {
+    let scene = scene_from(
+        descending,
+        PULSES,
+        Chirp::new(RadarParams::default().range_bandwidth),
+        Encoding::Single,
+        Timing::LightTime,
+    );
+    let path = write(&scene.product, "tide");
+    let target = scene.ground.point(TARGET.0, TARGET.1);
+    let place = WGS84.to_geodetic(target);
+    let antenna = descending(MIDDLE).position;
+    let east = Vec3::new(-place.longitude.sin(), place.longitude.cos(), 0.0);
+    let towards = antenna - target;
+    let heading = towards.dot(east).atan2(towards.dot(place.up().cross(east)));
+    let csv = format!(
+        "SEEN,{:.11},{:.11},{:.5},{:.3},12,2.4,2025-12-24T00:00:00,7,0,0,0,Triangular\n",
+        place.latitude.to_degrees(),
+        place.longitude.to_degrees(),
+        place.height,
+        (heading.to_degrees() - 90.0).rem_euclid(360.0)
+    );
+    let (surveys, _) = parse_reflectors(&csv).unwrap();
+    let file = L0bFile::open(path.as_ref()).unwrap();
+    let channel = file.channel(HV).unwrap();
+    let orbit = file.orbit(channel.epoch()).unwrap();
+    let settings = Settings {
+        azimuth_resolution: 9.0,
+        range_filter: RangeFilter::Kaiser(0.0),
+        troposphere: false,
+        ..Settings::nisar(Centroid::Doppler(0.0))
+    };
+    let options = Options {
+        search: 30.0,
+        least: 100.0,
+        breakdown: false,
+    };
+    let numbers = |tide: bool| {
+        let looked = (&channel, file.look_side().unwrap());
+        let csv = survey_with_tide(
+            looked,
+            &orbit,
+            &settings,
+            &Backend::Cpu,
+            &surveys,
+            options,
+            tide,
+            &mut |_| (),
+        );
+        let csv = csv.unwrap().csv;
+        let mut lines = csv.lines().map(|l| l.split(',').collect::<Vec<_>>());
+        let (header, row) = (lines.next().unwrap(), lines.next().unwrap());
+        [
+            "along_error_m",
+            "range_error_m",
+            "tide_along_m",
+            "tide_range_m",
+        ]
+        .map(|name| {
+            let column = header.iter().position(|h| *h == name).unwrap();
+            row[column].parse::<f64>().unwrap()
+        })
+    };
+    let (without, with) = (numbers(false), numbers(true));
+    println!("without {without:?}, with {with:?}");
+    assert_eq!(without[2..], with[2..]);
+    assert!(with[2].abs().max(with[3].abs()) > 0.01);
+    for axis in 0..2 {
+        assert!((without[axis] - with[axis] - with[axis + 2]).abs() < 2e-3);
     }
 }

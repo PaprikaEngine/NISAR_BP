@@ -163,7 +163,8 @@ of the chirp.
 
 ### Corner reflectors
 
-The 13 at Rosamond ([reflectors.md](reflectors.md)), mean ± standard deviation:
+The 13 at Rosamond ([reflectors.md](reflectors.md)), mean ± standard deviation, with neither ionosphere nor tide corrected
+(with both, see [reflectors.md](reflectors.md#result) and [ionosphere.md](ionosphere.md)):
 
 | | A/HH, `gaps` | A/HH, `resampled` | Change of each |
 |---|---|---|---|

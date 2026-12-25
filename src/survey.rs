@@ -52,7 +52,7 @@ pub struct Seen {
     /// Of the beam over the ground, m/s.
     pub ground_speed: f64,
     /// Displacement along the track and in slant range by the tide of the solid Earth,
-    /// and since the survey, m. The latter is in the prediction, the former is not.
+    /// and since the survey, m. The latter is in the prediction, the former only if asked for.
     pub tide: (f64, f64),
     pub drift: (f64, f64),
     /// From the middle of the beam to the closest move of the receive window, s.
@@ -83,6 +83,8 @@ struct Scene<'a> {
     side: LookSide,
     /// Largest distance from the predicted place, m.
     search: f64,
+    /// The prediction includes the tide of the solid Earth.
+    tide: bool,
 }
 
 impl Measurement {
@@ -121,7 +123,10 @@ impl Scene<'_> {
         let epoch = self.channel.epoch();
         let (start, end) = focuser.recorded();
         let now = epoch.plus(0.5 * (start + end));
-        let position = reflector.position(now);
+        let mut position = reflector.position(now);
+        if self.tide {
+            position = position + tides::displacement(position, now);
+        }
         let view = self.view(reflector, position, focuser, moves);
         let right_side = view.is_some_and(|seen| {
             self.orbit.state(seen.time).is_ok_and(|s| {
@@ -177,7 +182,7 @@ impl Scene<'_> {
             cross_section: reflector.cross_section(towards, self.wavelength()),
             ground_speed,
             tide: moved(tides::displacement(x, now))?,
-            drift: moved(surveyed - x).map(|(a, r)| (-a, -r))?,
+            drift: moved(surveyed - reflector.position(now)).map(|(a, r)| (-a, -r))?,
             window_move: (moves.iter().map(distance)).min_by(|a, b| a.abs().total_cmp(&b.abs())),
         })
     }
@@ -304,6 +309,9 @@ fn variants(settings: &Settings) -> Vec<(&'static str, Settings)> {
     if settings.troposphere {
         with("without troposphere", &|s| s.troposphere = false);
     }
+    if settings.ionosphere.is_some() {
+        with("without ionosphere", &|s| s.ionosphere = None);
+    }
     if settings.range_delay.is_some_and(|d| d != 0.0) {
         with("with a range delay of 0", &|s| s.range_delay = Some(0.0));
     }
@@ -426,7 +434,7 @@ pub const LEAST_SCR: f64 = 15.0;
 /// Predicts and measures the reflectors of `surveys` in an image focused with the
 /// settings `asked`, and reports to `report` line by line.
 pub fn survey(
-    (channel, side): (&Channel, LookSide),
+    scene: (&Channel, LookSide),
     orbit: &Orbit,
     asked: &Settings,
     backend: &Backend,
@@ -434,11 +442,29 @@ pub fn survey(
     options: Options,
     report: &mut dyn FnMut(&str),
 ) -> Result<Outcome> {
+    survey_with_tide(
+        scene, orbit, asked, backend, surveys, options, false, report,
+    )
+}
+
+/// [`survey`], with the tide of the solid Earth in the prediction if `tide`.
+#[allow(clippy::too_many_arguments)]
+pub fn survey_with_tide(
+    (channel, side): (&Channel, LookSide),
+    orbit: &Orbit,
+    asked: &Settings,
+    backend: &Backend,
+    surveys: &[Reflector],
+    options: Options,
+    tide: bool,
+    report: &mut dyn FnMut(&str),
+) -> Result<Outcome> {
     let scene = Scene {
         channel,
         orbit,
         side,
         search: options.search,
+        tide,
     };
     let epoch = channel.epoch();
     let focuser = Focuser::new(channel, orbit, asked.clone())?;
@@ -524,11 +550,21 @@ pub fn survey(
         csv += &csv_line(p, m.as_ref(), epoch, spacing);
     }
 
-    report.line(
+    let ionosphere = asked.ionosphere.as_deref();
+    report.line(format!(
         "\nmeasured minus predicted position in m, along the track on the ground and in slant\n\
-         range. The prediction has the drift since the survey, but neither tide nor ionosphere.\n\
+         range. The prediction has the drift since the survey, {}.\n\
          ± is the standard deviation expected from clutter.",
-    );
+        match (tide, ionosphere) {
+            (false, None) => "but neither tide nor ionosphere",
+            (true, None) => "and the tide, but not the ionosphere",
+            (false, Some(_)) => "but not the tide; the image is corrected for the ionosphere",
+            (true, Some(_)) => "and the tide; the image is corrected for the ionosphere",
+        }
+    ));
+    if let Some(ionosphere) = ionosphere {
+        report.line(format!("ionosphere: {}", ionosphere.profile.source));
+    }
     report.line(format!(
         "  {:>6} {:>7} {:>5} {:>7} {:>5} {:>5} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>7}",
         "id",
@@ -589,18 +625,35 @@ pub fn survey(
     report.line(format!("  along {}", summary(&along)));
     report.line(format!("  range {}", summary(&range)));
     report.line("what the prediction contains or lacks, on average:");
+    let removed = |place: fn(&(f64, f64), &Seen) -> f64| -> Result<Vec<f64>> {
+        let values = good.iter().map(|(seen, reflector, _)| {
+            let effect = focuser.ionosphere(reflector.position(now))?;
+            Ok(effect.map(|e| place(&e, seen)))
+        });
+        values.filter_map(Result::transpose).collect()
+    };
+    let effects = [
+        (
+            "ionosphere (removed from the image), along",
+            removed(|e, seen| e.1 * seen.ground_speed)?,
+        ),
+        (
+            "ionosphere (removed from the image), range",
+            removed(|e, _| e.0)?,
+        ),
+    ];
+    let has_tide = if tide { "in it" } else { "not in it" };
+    let tide_names =
+        ["along", "range"].map(|axis| format!("solid Earth tide ({has_tide}), {axis}"));
     for (name, values) in [
         ("drift since the survey, along", column(&|g| g.0.drift.0)),
         ("drift since the survey, range", column(&|g| g.0.drift.1)),
-        (
-            "solid Earth tide (not in it), along",
-            column(&|g| g.0.tide.0),
-        ),
-        (
-            "solid Earth tide (not in it), range",
-            column(&|g| g.0.tide.1),
-        ),
-    ] {
+        (tide_names[0].as_str(), column(&|g| g.0.tide.0)),
+        (tide_names[1].as_str(), column(&|g| g.0.tide.1)),
+    ]
+    .into_iter()
+    .chain(effects.into_iter().filter(|_| ionosphere.is_some()))
+    {
         report.line(format!("  {name}: {}", summary(&values)));
     }
     report.line("slopes, with standard errors:");

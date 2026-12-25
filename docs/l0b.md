@@ -162,7 +162,8 @@ Diagnostic mode 2 (a third dimension for the receivers) is refused.
 product or a calibration file, the beam direction, terrain and the weights of the
 pulses. On request, `src/antenna.rs` corrects the antenna pattern, and `src/rfi.rs`
 removes the calibration tone and interference. External files are described in
-[ancillary.md](ancillary.md). Still missing is the ionosphere.
+[ancillary.md](ancillary.md). `src/ionosphere.rs` corrects the
+ionosphere, if asked to.
 
 | Effect | What the product provides | Remark |
 |---|---|---|
@@ -170,7 +171,7 @@ removes the calibration tone and interference. External files are described in
 | Antenna phase centre | the orbit is said to be that of the phase centre (S 4.5.1); `lowRateTelemetry/attitude/quaternions` rotate from antenna to ECEF axes | No lever arm is given, and isce3's focus.py applies none that I found. Orbits from elsewhere may refer to another point. |
 | Motion between transmission and reception | nothing needed | Handled by `Timing::LightTime`. Stop-and-go puts the image 23 m off along track. isce3 solves for the delay per pixel (`cxx/isce3/focus/BistaticDelay.icc`). |
 | Troposphere | nothing | Metres of range delay. `geolocation::dry_troposphere` is isce3's simple model, `dry_troposphere_model: tsx`. |
-| Ionosphere | nothing | Significant at L band. |
+| Ionosphere | nothing | Metres at L band. External: [ionosphere.md](ionosphere.md). |
 | Electronic delay | nothing in S. (T has `rangeDelayAdjustment`, zero, which S lacks.) | isce3 takes a range delay per bandwidth and polarisation from an external calibration file (`share/nisar/schemas/rslc_calibration.yaml`). Read by `ancillary::ExternalCalibration`. |
 | Antenna pattern, receive beams | attitude; `RD`, `WD`, `WL`, `sampleRateDBF`, `listOfRxTRMs`, `listOfTxTRMs`, `caltone`; under `highRateTelemetry/tx?/rx?/QFSP?`, `CHIRP_CORRELATOR_{I,Q}{1,2,3}_*` and `CP_CAL_TYPE_*0` | Handled by `antenna::AntennaPattern`. The patterns themselves are external. The beam is 0.9° off the normal in azimuth, as the external patterns show, too. |
 | Calibration tone, interference | `lowRateTelemetry/DRT/MISC/CP_IFSW_CALTONE_PHASE_STEP_?`: frequency of the tone, as 2⁻³² of 240 MHz above 1200 MHz | Handled by `rfi::Cleaning`, before compression as in isce3. |
