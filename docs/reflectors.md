@@ -40,7 +40,7 @@ along the track with -0.2 m, or down to -0.9 m with other maps (those were run w
 - **As delivered**, without a correction for the ionosphere, an image of this pass is 1.7 m too far in
   slant range (2.7 m on the ground) and 0.2 m off along the track.
 - **Band B is wrong** by 3.8 m relative to A. Our images are not to be trusted to better than
-  that in B. The cause is unknown. With `resampled`, B minus A is 3.9 m as delivered and 4.0 m corrected.
+  that in B. The cause is an error of the L0B product: [band-b.md](band-b.md). With `resampled`, B minus A is 3.9 m as delivered and 4.0 m corrected.
 
 This is one pass over one site, and all 13 reflectors are within 3.4 km of slant range and 0.4 s.
 It is one measurement of the offset, not 13. The scatter shows how precise the images are, not how accurate.
@@ -423,18 +423,10 @@ moves three times. The value at 58.5 s is 3 standard errors off. Whether the off
   trigger and converter delays common to both bands; the specification of the L0B does not mention the delay of its filters; isce3 only
   remarks that the ranges in the product are assumed to have been corrected for them. NISAR's list of known issues says that
   band B needs better *radiometric* calibration, and nothing of its range.
-- **Two leads**, not established:
-  1. isce3 counts the delay from the first sample of the replica. Its centre is then not half a pulse later, unless the pulse
-     is a whole number of samples long. For 4.4 µs at 6 MHz that puts B 5.0 m too far, for 5.0 µs at 6 MHz not at all. (In A it is
-     +1.25 m for 20.6 µs at 24 MHz, 0 for 20.0 µs and -0.6 m for 32.7 µs at 48 MHz. If the delay of
-     -53.24 m comes from one of the two 20 MHz modes, the other is off by 1.25 m in the official RSLC as well.)
-  2. In all four products `slantRange` of B starts at the smallest delay of the receive window (`RD + WD`) plus a constant, to
-     5 cycles of 240 MHz, though a sample of B is 40 cycles. If the samples in truth lie on a fixed grid of 40 cycles, the
-     start is wrong by the remainder, which differs from pass to pass but not within one. With lead 1, and up to a whole
-     sample, this gives +11.2 m for Tokyo and +8.1 m for Rosamond relative to Oklahoma (10.4 and 7.2 m were seen), but some
-     17 m for Tanegashima, where 21.4 m were seen. `bgrid.py` prints the numbers.
-
-  To settle it takes more passes in one mode, or a word from the project.
+- **The cause was found since**, in the L0B products: [band-b.md](band-b.md). `slantRange` starts too early by up to one sample, by an amount
+  that follows from the telemetry. `--band-b-alignment empirical` allows for it: B at Rosamond goes from +3.91 to -1.01 m, with
+  a constant from Oklahoma. It is off by default, and all numbers on this page are without it. The variation within a pass in the
+  table above is not in the raw data.
 
 ### Against NISAR's numbers
 
@@ -488,7 +480,8 @@ below. In `/data/out/rosamond/`, those with a delay for each block, and the figu
 - The range delay at 40 MHz to better than some 0.5 m, and that at 20 MHz independently of NISAR's reflectors.
 - **The shift along the track from NISAR's TEC files**: in Oklahoma it doubles the scatter.
 - Which part of the pulse its time refers to. The effect, 0.07 to 0.11 m, is less than what is uncertain.
-- Why band B is off, and by an amount that changes; the delay of B as such.
+- The delay of band B to better than a metre. Why B is off is in [band-b.md](band-b.md), which also gives reason to
+  suspect that A at 20 MHz is off by 3.1 m in some products.
 - The cause of the 0.24 m between the halves of the beam at Rosamond.
 - Dependence on range, height or time in the scene: 13 reflectors in one row and 4 in two groups cannot separate them.
 - The official RSLCs of these passes were not at hand. NISAR's reflector-based numbers were taken from slides.

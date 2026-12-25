@@ -106,6 +106,12 @@ pub const NISAR_RANGE_KAISER: f64 = 1.6;
 /// Their radiometric calibration refers to pixels of this spacing.
 pub const NISAR_LINE_FREQUENCY: f64 = 1520.0;
 
+/// **Empirical** range delay of band B, m, for [`aligned_band_b_delay`]. It puts band B on four
+/// corner reflectors in Oklahoma on 28 October 2026 once the error of `slantRange` is taken
+/// out: -19.65 (`EXT_CAL_05`) + 3.17 (error on the reflectors) - 21.86 (35 ticks). It is not a
+/// constant of NISAR's.
+pub const EMPIRICAL_BAND_B_DELAY: f64 = -38.34;
+
 #[derive(Debug)]
 pub enum FocusError {
     L0b(L0bError),
@@ -1057,13 +1063,7 @@ impl<'a> Focuser<'a> {
         let nominal = self.channel.slant_range(i);
         match self.settings.range_delay {
             Some(delay) => nominal + delay,
-            None => {
-                let (duration, rate) = (self.channel.chirp_duration(), self.channel.sample_rate());
-                let half = nisar_half_length(duration, rate) as f64;
-                // Of the first sample of the replica, after the start of the pulse.
-                let late = 0.5 * duration - half / rate;
-                nominal - 0.5 * SPEED_OF_LIGHT * late
-            }
+            None => nominal - replica_start(self.channel),
         }
     }
 
@@ -1376,6 +1376,33 @@ impl<'a> Focuser<'a> {
             times,
         ))
     }
+}
+
+/// Range between the start of the pulse and the first sample of the replica, m. Negative if
+/// the replica is longer.
+fn replica_start(channel: &Channel) -> f64 {
+    let (duration, rate) = (channel.chirp_duration(), channel.sample_rate());
+    let half = nisar_half_length(duration, rate) as f64;
+    0.5 * SPEED_OF_LIGHT * (0.5 * duration - half / rate)
+}
+
+/// [`Settings::range_delay`] that puts an image of band B where its echoes are, by a model
+/// inferred from four products (`docs/band-b.md`): the grid starts later than `slantRange`
+/// says ([`Channel::range_start_error`]), the pulse is centred, and the delay is
+/// [`EMPIRICAL_BAND_B_DELAY`]. Not what NISAR's RSLC products do.
+///
+/// # Errors
+/// If the channel is not of band B, or the product lacks the telemetry.
+pub fn aligned_band_b_delay(channel: &Channel) -> std::result::Result<f64, L0bError> {
+    if channel.id().frequency != 'B' {
+        let reason = format!("{} is not an image of band B", channel.id());
+        return Err(L0bError::Request(reason));
+    }
+    let error = channel.range_start_error()?.ok_or_else(|| {
+        let reason = format!("no RD, WD and sampleRateDBF for {}", channel.id());
+        L0bError::Request(reason)
+    })?;
+    Ok(EMPIRICAL_BAND_B_DELAY - error - replica_start(channel))
 }
 
 /// Stage of [`Block::profile`] that is all of the back-projection. Those beginning with

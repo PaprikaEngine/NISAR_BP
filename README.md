@@ -28,8 +28,10 @@ Back-projection processing for NISAR, written in Rust with Vulkan (ash).
   some 0.5 m) and the tide of the solid Earth corrected, -0.12 m in range. On 4 in Oklahoma, at 20 MHz in quad-pol,
   they are 1.19 m off in range, and 0.02 m with NISAR's TEC file and the tide. That is partly circular, as NISAR's range delay was fitted on
   the reflectors there; along the track it is 0.1 to 0.3 m. The 5 MHz band is off in range by +3.9 m on one site and -3.2 m on the other
-  after correction, unexplained:
+  after correction (next item):
   [docs/reflectors.md](docs/reflectors.md).
+- Band B is up to 18 m off in NISAR's products, by an amount that changes from one to the next. Why, and an option
+  for it: [docs/band-b.md](docs/band-b.md).
 - Corrects the delay in the ionosphere, on request, with NISAR's own TEC files as isce3 does, or
   with global maps: [docs/ionosphere.md](docs/ionosphere.md).
 - Impulse-response analysis: peak position, -3 dB width, PSLR and ISLR along

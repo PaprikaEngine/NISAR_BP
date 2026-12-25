@@ -21,7 +21,7 @@ nisar-bp ionosphere --input L0B.h5 --orbit MOE.xml --tec FILE   # only print the
 | Rosamond, slant range, before | +1.670 ± 0.028 m |
 | ... with a map forecast by a day (share 0.71) and the tide of the solid Earth | **-0.118 ± 0.027 m**, but the correction itself is uncertain by **some 0.5 m** |
 | Rosamond, along the track, before and after | -0.180 ± 0.064 m, **-0.217 ± 0.064 m**; other maps give down to -0.87 m |
-| Offset between bands A and B | **not** explained: the ionosphere gives +0.1 to +0.2 m, observed are -18.2 to +3.2 m |
+| Offset between bands A and B | **not** explained by it: the ionosphere gives +0.1 to +0.2 m, observed are -18.2 to +3.2 m. The cause is in the L0B: [band-b.md](band-b.md) |
 | Oklahoma, slant range, before and after, NISAR's file and tide | +1.194 ± 0.080 m, **+0.019 ± 0.071 m**; with CODE's rapid map x 0.71 -0.99 m |
 | Oklahoma, along the track | +0.125 ± 0.116 m, +0.261 ± 0.225 m: the shift from NISAR's file **doubles the scatter** |
 

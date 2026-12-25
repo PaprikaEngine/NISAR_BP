@@ -257,6 +257,13 @@ fn print_channel(file: &L0bFile, c: &Channel) {
             c.slant_range(m - 1) / 1e3
         ),
     );
+    show(
+        "start of it off by",
+        c.range_start_error().map(|e| match e {
+            Some(e) => format!("{e:.3} m, inferred (docs/band-b.md)"),
+            None => or_absent(None::<f64>),
+        }),
+    );
     show_ok("epoch", c.epoch());
     if let [first, .., last] = c.times() {
         show_ok("first pulse", c.epoch().plus(*first));

@@ -100,6 +100,10 @@ pub mod paths {
     pub const LUT: &str = "BFPQLUT";
     pub const PHASE_CORRECTION: &str = "basebandPhaseCorrection";
     pub const PULSE_VALID: &str = "pulseHasValidSamples";
+    /// Per pulse and receiver, when the receive window opens: round trip and offset, ticks.
+    pub const WINDOW_OPENING: [&str; 2] = ["RD", "WD"];
+    /// Clock of these, Hz.
+    pub const WINDOW_CLOCK: &str = "sampleRateDBF";
     /// Attribute of the samples.
     pub const RECEIVE_ONLY: &str = "isReceiveOnly";
 
@@ -739,6 +743,48 @@ impl Channel {
         self.range_start + i as f64 * self.range_spacing
     }
 
+    /// By how much [`Self::slant_range`] appears to be wrong, m, to be *subtracted* from it;
+    /// zero or negative. `None` if the product lacks the telemetry of the receive window.
+    ///
+    /// **An inference from four products, not a documented convention** (`docs/band-b.md`).
+    /// The window opens at multiples of 5 ticks of 240 MHz, but a sample of band B lasts 40.
+    /// When the window has moved within a product, the L0B processor resamples the lines to
+    /// one grid: that of the lines whose opening lies furthest beyond a whole sample after the
+    /// earliest one. `slantRange` still starts as if it were the grid of the earliest. The
+    /// difference is less than a sample, constant within a product, and zero if all openings
+    /// are whole samples apart. Another rule, a grid fixed at 25 ticks, fits these products too.
+    pub fn range_start_error(&self) -> Result<Option<f64>> {
+        let path = |name: &str| format!("{}/{name}", self.rx_group);
+        let clock_path = path(paths::WINDOW_CLOCK);
+        let Some(clock) = optional(number(&self.file, &clock_path))? else {
+            return Ok(None);
+        };
+        let ticks = clock / self.sample_rate();
+        if (ticks - ticks.round()).abs() > 1e-6 * ticks || ticks < 0.5 {
+            let reason = format!("a sample lasts {ticks} ticks, not a whole number");
+            return Err(unexpected(&clock_path, reason));
+        }
+        let mut openings = vec![0; self.n_pulses()];
+        for name in paths::WINDOW_OPENING {
+            let path = path(name);
+            let Some(data) = optional(dataset(&self.file, &path))? else {
+                return Ok(None);
+            };
+            let shape = data.shape();
+            if shape.len() != 2 || shape[0] != openings.len() || shape[1] == 0 {
+                return Err(unexpected(&path, format!("unexpected shape {shape:?}")));
+            }
+            // The first receiver, which is the first to see the near range.
+            let first = data.read_slice_2d::<u32, _>((.., 0..1));
+            for (sum, value) in openings.iter_mut().zip(first.map_err(failed(&path))?) {
+                *sum += u64::from(value);
+            }
+        }
+        let late = furthest_beyond_a_sample(&openings, ticks.round() as u64);
+        // Zero rather than "-0".
+        Ok(Some(0.0 - 0.5 * SPEED_OF_LIGHT * late as f64 / clock))
+    }
+
     /// Reference of all times of this channel.
     pub fn epoch(&self) -> UtcTime {
         self.epoch
@@ -1059,6 +1105,13 @@ impl Channel {
     }
 }
 
+/// Largest remainder of the time since the earliest opening, in samples of `ticks` ticks.
+fn furthest_beyond_a_sample(openings: &[u64], ticks: u64) -> u64 {
+    let earliest = openings.iter().min().copied().unwrap_or(0);
+    let beyond = openings.iter().map(|o| (o - earliest) % ticks);
+    beyond.max().unwrap_or(0)
+}
+
 /// Runs of samples that are not finite.
 fn not_finite(row: &[Complex32]) -> Vec<Range<usize>> {
     let mut runs: Vec<Range<usize>> = Vec::new();
@@ -1103,6 +1156,29 @@ mod tests {
         assert_eq!(complement(&valid, &(12..20)), []);
         assert_eq!(complement(&valid, &(85..95)), [0..10]);
         assert_eq!(complement(&[], &(5..8)), [0..3]);
+    }
+
+    /// The openings of the four products in docs/band-b.md, and what was measured there.
+    #[test]
+    fn grid_of_the_lines_left_alone() {
+        let oklahoma = [
+            1407390, 1407590, 1407795, 1408000, 1408210, 1408425, 1407965, 1408185,
+        ];
+        let tokyo = [
+            1407885, 1408090, 1407625, 1407160, 1407375, 1408265, 1408485, 1409385,
+        ];
+        let rosamond = [
+            1407875, 1407640, 1407405, 1407170, 1406260, 1406035, 1406480, 1406255, 1406705,
+            1407160, 1406945, 1406730, 1406515, 1406985, 1407455, 1407925, 1407730, 1407535,
+            1407345,
+        ];
+        assert_eq!(furthest_beyond_a_sample(&oklahoma, 40), 35);
+        assert_eq!(furthest_beyond_a_sample(&oklahoma, 10), 5);
+        assert_eq!(furthest_beyond_a_sample(&tokyo, 40), 25);
+        assert_eq!(furthest_beyond_a_sample(&rosamond, 40), 30);
+        assert_eq!(furthest_beyond_a_sample(&rosamond, 5), 0);
+        assert_eq!(furthest_beyond_a_sample(&[1406810], 40), 0);
+        assert_eq!(furthest_beyond_a_sample(&[], 40), 0);
     }
 
     #[test]

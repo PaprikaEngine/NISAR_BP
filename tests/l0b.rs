@@ -24,7 +24,8 @@ use nisar_bp::{
     compare::View,
     data::RangeAxis,
     focus::{
-        Backend, Balance, Centroid, EchoCache, Focuser, GeographicGrid, Grid, RangeFilter, Settings,
+        Backend, Balance, Centroid, EMPIRICAL_BAND_B_DELAY, EchoCache, Focuser, GeographicGrid,
+        Grid, RangeFilter, Settings, aligned_band_b_delay,
     },
     geolocation::{Attitude, ConstantHeight, time_at_sine},
     geometry::{SPEED_OF_LIGHT, Timing, Trajectory, Vec3},
@@ -634,6 +635,91 @@ fn metadata() {
     let orbit = file.orbit(channel.epoch()).unwrap();
     let expected = Orbit::new(product.orbit).unwrap();
     assert!((orbit.start() - expected.start()).abs() < 1e-9);
+}
+
+/// Makes the image of `path` one of band B whose `slantRange` starts too early, as in NISAR's
+/// products (docs/band-b.md): the receive window opens at `openings`, in 40ths of a sample.
+fn misplace_band_b(path: &Path, openings: &[u32], too_early: f64) {
+    let file = File::open_rw(path).unwrap();
+    let swaths = file.group("/science/LSAR/RRSD/swaths").unwrap();
+    swaths.relink("frequencyA", "frequencyB").unwrap();
+    let tx = swaths.group("frequencyB/txH").unwrap();
+    let ranges = tx.dataset("slantRange").unwrap();
+    let start = |r: &f64| r - too_early;
+    let moved: Vec<f64> = ranges.read_raw().unwrap().iter().map(start).collect();
+    ranges.write_raw(&moved).unwrap();
+    let rate = SPEED_OF_LIGHT / (2.0 * (moved[1] - moved[0]));
+    let rx = tx.group("rxV").unwrap();
+    put_scalar(&rx, "sampleRateDBF", 40.0 * rate);
+    // Two receivers, of which the first counts, and the parts of the time apart.
+    let (rd, wd): (Vec<_>, Vec<_>) = openings.iter().map(|o| ([o - 7, 1], [7, 2])).unzip();
+    put(&rx, "RD", &[openings.len(), 2], rd.as_flattened());
+    put(&rx, "WD", &[openings.len(), 2], wd.as_flattened());
+}
+
+/// Band B in a product with the error of `slantRange` is where it would be without.
+#[test]
+fn band_b_with_a_wrong_start_is_aligned() {
+    const BV: ChannelId = ChannelId {
+        frequency: 'B',
+        ..HV
+    };
+    let product = scene(PULSES, ChirpDirection::Up, Encoding::Single).product;
+    let ground = ground(state, RadarParams::default().look_angle);
+    let focus = |path: &Path, id, delay: &dyn Fn(&nisar_bp::l0b::Channel) -> Option<f64>| {
+        let file = L0bFile::open(path).unwrap();
+        let channel = file.channel(id).unwrap();
+        let orbit = file.orbit(channel.epoch()).unwrap();
+        let settings = Settings {
+            troposphere: false,
+            range_delay: delay(&channel),
+            ..Settings::nisar(Centroid::Doppler(0.0))
+        };
+        let focuser = Focuser::new(&channel, &orbit, settings).unwrap();
+        let pixels = (-8..=8)
+            .map(|i| ground.point(0.0, 3.0 * f64::from(i)))
+            .collect();
+        let prepared = focuser.prepare(&mut EchoCache::new(None), pixels).unwrap();
+        focuser.project(&Backend::Cpu, prepared).unwrap().image
+    };
+
+    let right = write(&product, "band-b-right");
+    let expected = focus(right.as_ref(), HV, &|channel| {
+        // Without the telemetry nothing is known.
+        assert_eq!(channel.range_start_error().unwrap(), None);
+        assert!(aligned_band_b_delay(channel).is_err());
+        None
+    });
+
+    // The window opens 5 and 10 samples, the first two times 5 ticks later still.
+    let openings: Vec<u32> = (0..PULSES)
+        .map(|n| 1_407_390 + [205, 405, 0, 200][4 * n / PULSES])
+        .collect();
+    let spacing = SPEED_OF_LIGHT / (2.0 * product.raw.window().sample_rate);
+    let error = 5.0 / 40.0 * spacing;
+    let wrong = write(&product, "band-b-wrong");
+    misplace_band_b(wrong.as_ref(), &openings, error);
+    let aligned = focus(wrong.as_ref(), BV, &|channel| {
+        let found = channel.range_start_error().unwrap().unwrap();
+        assert!((found + error).abs() < 1e-9, "{found} for {error}");
+        Some(aligned_band_b_delay(channel).unwrap() - EMPIRICAL_BAND_B_DELAY)
+    });
+    let untouched = focus(wrong.as_ref(), BV, &|_| None);
+    let peak = expected.iter().map(|v| v.norm()).fold(0.0, f64::max);
+    let difference = |image: &[Complex64]| {
+        let pairs = image.iter().zip(&expected);
+        pairs.map(|(a, b)| (a - b).norm()).fold(0.0, f64::max) / peak
+    };
+    assert!(difference(&aligned) < 1e-6, "{}", difference(&aligned));
+    assert!(difference(&untouched) > 0.1);
+
+    // Band A is refused, whatever the telemetry says.
+    let file = File::open_rw(&wrong).unwrap();
+    let swaths = file.group("/science/LSAR/RRSD/swaths").unwrap();
+    swaths.relink("frequencyB", "frequencyA").unwrap();
+    drop((swaths, file));
+    let file = L0bFile::open(wrong.as_ref()).unwrap();
+    assert!(aligned_band_b_delay(&file.channel(HV).unwrap()).is_err());
 }
 
 /// A block is the corresponding part of the whole, with the time axis shifted and

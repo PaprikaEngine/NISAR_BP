@@ -24,6 +24,7 @@ use nisar_bp::{
     focus::{
         Backend, Balance, Centroid, EchoCache, FocusError, Focuser, GeographicGrid, Grid,
         NISAR_BORESIGHT, NISAR_LINE_FREQUENCY, Prepared, RangeFilter, Settings,
+        aligned_band_b_delay,
     },
     geolocation::{Attitude, ConstantHeight, LookSide, locate_zero_doppler},
     geometry::{SPEED_OF_LIGHT, Timing},
@@ -83,6 +84,12 @@ focus options (real data; needs the feature hdf5):
                               kaiser:1.6, as RSLC), the others the spectrum
   --equalise                  takes no value; divide the chirp spectrum out
   --range-delay <m>|none      correction of the range axis (default: from the RSLC)
+  --band-b-alignment off|empirical
+                              band B only: instead of the range delay of the
+                              calibration file, one inferred from four products and
+                              fitted on one. B was then 0 to 1 m from A in three, and
+                              5 m in one, instead of 3 to 18 m. The image no longer
+                              lies on the RSLC; see docs/band-b.md (default: off)
   --troposphere on|off        delay of the dry atmosphere (default: on, as RSLC)
   --tec <json>                correct for the ionosphere with a TEC file of NISAR that
                               covers the pass (default: no correction, as RSLC) ...
@@ -310,6 +317,7 @@ pub fn focus(args: &[&str]) -> Result<()> {
             "--azimuth-window",
             "--range-window",
             "--range-delay",
+            "--band-b-alignment",
             "--troposphere",
             "--tec",
             "--ionex",
@@ -478,6 +486,14 @@ fn setup<'a>(args: &Arguments<'a>) -> Result<Setup<'a>> {
         (None | Some("none"), _) => None,
         _ => args.number("--range-delay")?,
     };
+    match args.get("--band-b-alignment") {
+        None | Some("off") => {}
+        Some("empirical") if args.get("--range-delay").is_some() => {
+            return Err("--band-b-alignment and --range-delay exclude each other".into());
+        }
+        Some("empirical") => settings.range_delay = Some(aligned_band_b_delay(&channel)?),
+        Some(other) => return Err(invalid("--band-b-alignment", other)),
+    }
     let switch = |name: &str, default: bool| match args.get(name) {
         None => Ok(default),
         Some("on") => Ok(true),
@@ -788,6 +804,9 @@ fn focus_grid(args: &Arguments) -> Result<()> {
         "range_delay",
         delay.map_or("none".into(), |d| d.to_string()),
     );
+    if args.get("--band-b-alignment") == Some("empirical") {
+        description.set("band_b_alignment", "empirical, see docs/band-b.md");
+    }
     description.set("attitude", attitude_source);
     for option in ["--ext-cal", "--antenna-pattern", "--int-cal"] {
         description.set(&option[2..], args.get(option).unwrap_or("none"));
@@ -1514,6 +1533,7 @@ pub fn reflectors_in_echoes(args: &[&str]) -> Result<()> {
         "--look",
         "--range-window",
         "--range-delay",
+        "--band-b-alignment",
         "--troposphere",
         "--tec",
         "--ionex",
