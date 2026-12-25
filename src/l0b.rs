@@ -746,13 +746,15 @@ impl Channel {
     /// By how much [`Self::slant_range`] appears to be wrong, m, to be *subtracted* from it;
     /// zero or negative. `None` if the product lacks the telemetry of the receive window.
     ///
-    /// **An inference from four products, not a documented convention** (`docs/band-b.md`).
+    /// **An inference from products, not a documented convention** (`docs/band-b.md`): found on
+    /// four, and right about band B of a fifth, for which it was written down beforehand.
     /// The window opens at multiples of 5 ticks of 240 MHz, but a sample of band B lasts 40.
     /// When the window has moved within a product, the L0B processor resamples the lines to
     /// one grid: that of the lines whose opening lies furthest beyond a whole sample after the
     /// earliest one. `slantRange` still starts as if it were the grid of the earliest. The
     /// difference is less than a sample, constant within a product, and zero if all openings
-    /// are whole samples apart. Another rule, a grid fixed at 25 ticks, fits these products too.
+    /// are whole samples apart. (A grid fixed at 25 ticks fitted the four products,
+    /// too, but not the fifth.)
     pub fn range_start_error(&self) -> Result<Option<f64>> {
         let path = |name: &str| format!("{}/{name}", self.rx_group);
         let clock_path = path(paths::WINDOW_CLOCK);
@@ -1179,6 +1181,19 @@ mod tests {
         assert_eq!(furthest_beyond_a_sample(&rosamond, 5), 0);
         assert_eq!(furthest_beyond_a_sample(&[1406810], 40), 0);
         assert_eq!(furthest_beyond_a_sample(&[], 40), 0);
+    }
+
+    /// The product of the blind test in docs/band-b.md. A grid fixed at 25 ticks, the other
+    /// rule for the products above, would give 5, and 18.7 m less.
+    #[test]
+    fn grid_of_the_lines_left_alone_predicted() {
+        let tanegashima = [
+            1406960, 1407145, 1406660, 1406855, 1407050, 1407925, 1408130,
+        ];
+        assert_eq!(furthest_beyond_a_sample(&tanegashima, 40), 35);
+        assert_eq!(furthest_beyond_a_sample(&tanegashima, 5), 0);
+        let earliest = tanegashima.iter().min().unwrap();
+        assert_eq!((25 + 40 - earliest % 40) % 40, 5);
     }
 
     #[test]

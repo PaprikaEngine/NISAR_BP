@@ -282,6 +282,8 @@ to 17 February 2026: these very reflectors, eight to eleven months before, with 
 rest of the troposphere are not mentioned. So +0.02 m shows that the processor, the orbit and the TEC file reproduce
 NISAR's calibration on a later day and in this mode. It does not show that the delay is right in
 absolute terms: an error of NISAR's electron content that is always the same is in the delay, too, and cancels.
+So does an error of `slantRange`: that of A appears to be 3.1 m too small in this product, and probably in those the delay was fitted on. **Where it is right, as at Tanegashima, 20 MHz images are
+some 4 m too far**: there A steps by -3.6 m where the products change from 20 to 40 MHz ([band-b.md](band-b.md#band-a-across-the-seam)).
 
 Each reflector, A/HH, TEC file and tide (m, dB, dB m²; ± is what clutter explains):
 
@@ -383,7 +385,7 @@ are at least in part the difference between a humid October morning and dry wint
 
 (The difference between the halves scatters by up to 0.17 m between the reflectors at Oklahoma, so it is not significant there.)
 
-- **Range.** With NISAR's own files the 20 MHz images reproduce NISAR's calibration to a few cm. In absolute terms the accuracy is limited
+- **Range.** With NISAR's own files the 20 MHz images reproduce NISAR's calibration to a few cm, in this product; in others they can be 3 to 4 m off ([band-b.md](band-b.md)). In absolute terms the accuracy is limited
   by the electron content, on whose level NISAR's file and the maps differ by 0.7 to 1.5 m of delay here.
 - **Along the track.** The offset of Rosamond is **not reproduced**: it has the opposite sign. A wrong time tag,
   say of the start instead of the centre of the pulse (10 µs or 0.07 m at 20 MHz, 16 µs or 0.11 m at 40 MHz), would shift both the same way; what the
@@ -477,11 +479,11 @@ below. In `/data/out/rosamond/`, those with a delay for each block, and the figu
 - **The electron content**, the largest term. NISAR's file and the global maps differ by a factor of almost 3 below the
   satellite in Oklahoma, and the reflectors cannot decide, as NISAR's delay was fitted with such files. Rosamond with
   NISAR's file, which was not published yet, would show whether the two sites agree. The sign of the Faraday rotation was not checked.
-- The range delay at 40 MHz to better than some 0.5 m, and that at 20 MHz independently of NISAR's reflectors.
+- The range delay at 40 MHz to better than some 0.5 m, and that at 20 MHz independently of NISAR's reflectors. It cannot hold for all products to better than 3 to 4 m.
 - **The shift along the track from NISAR's TEC files**: in Oklahoma it doubles the scatter.
 - Which part of the pulse its time refers to. The effect, 0.07 to 0.11 m, is less than what is uncertain.
-- The delay of band B to better than a metre. Why B is off is in [band-b.md](band-b.md), which also gives reason to
-  suspect that A at 20 MHz is off by 3.1 m in some products.
+- The delay of band B to better than a metre. Why B is off is in [band-b.md](band-b.md), which also has
+  evidence that A at 20 MHz is off by 3 to 4 m in some products.
 - The cause of the 0.24 m between the halves of the beam at Rosamond.
 - Dependence on range, height or time in the scene: 13 reflectors in one row and 4 in two groups cannot separate them.
 - The official RSLCs of these passes were not at hand. NISAR's reflector-based numbers were taken from slides.

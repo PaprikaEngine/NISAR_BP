@@ -30,8 +30,9 @@ Back-projection processing for NISAR, written in Rust with Vulkan (ash).
   the reflectors there; along the track it is 0.1 to 0.3 m. The 5 MHz band is off in range by +3.9 m on one site and -3.2 m on the other
   after correction (next item):
   [docs/reflectors.md](docs/reflectors.md).
-- Band B is up to 18 m off in NISAR's products, by an amount that changes from one to the next. Why, and an option
-  for it: [docs/band-b.md](docs/band-b.md).
+- Band B is up to 18 m off in NISAR's products, by an amount that changes from one to the next. The rule found for it
+  predicted a further product to 0.2 m. Band A at 20 MHz appears to vary by 3 to 4 m, too, so the 0.02 m in Oklahoma do not hold for every
+  product. Why, and an option for band B: [docs/band-b.md](docs/band-b.md).
 - Corrects the delay in the ionosphere, on request, with NISAR's own TEC files as isce3 does, or
   with global maps: [docs/ionosphere.md](docs/ionosphere.md).
 - Impulse-response analysis: peak position, -3 dB width, PSLR and ISLR along

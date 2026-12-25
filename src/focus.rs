@@ -1387,7 +1387,7 @@ fn replica_start(channel: &Channel) -> f64 {
 }
 
 /// [`Settings::range_delay`] that puts an image of band B where its echoes are, by a model
-/// inferred from four products (`docs/band-b.md`): the grid starts later than `slantRange`
+/// inferred from products, not documented (`docs/band-b.md`): the grid starts later than `slantRange`
 /// says ([`Channel::range_start_error`]), the pulse is centred, and the delay is
 /// [`EMPIRICAL_BAND_B_DELAY`]. Not what NISAR's RSLC products do.
 ///

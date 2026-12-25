@@ -11,6 +11,7 @@ The tables below are from before, except where stated; `--balance gaps` still gi
 
 This is agreement with isce3, whose formulas and calibration files are used, not proof
 of absolute accuracy: no surveyed target is in the scene. See "Open".
+Band A of this product, ours and the RSLC, probably lies some 4 m too far in slant range: [band-b.md](band-b.md#band-a-across-the-seam).
 
 - L0B: `NISAR_L0_PR_RRSD_038_024_A_148S_20261212T202843_20261212T202851_P05036_F_J_001.h5`
 - RSLC: `NISAR_L1_PR_RSLC_038_024_A_017_2005_DHDH_M_20261212T202846_20261212T202902_P05036_N_P_J_001.h5`

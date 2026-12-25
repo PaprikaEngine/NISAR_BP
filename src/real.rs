@@ -86,9 +86,9 @@ focus options (real data; needs the feature hdf5):
   --range-delay <m>|none      correction of the range axis (default: from the RSLC)
   --band-b-alignment off|empirical
                               band B only: instead of the range delay of the
-                              calibration file, one inferred from four products and
-                              fitted on one. B was then 0 to 1 m from A in three, and
-                              5 m in one, instead of 3 to 18 m. The image no longer
+                              calibration file, one inferred from the telemetry and
+                              fitted on one product. B was then 0 to 2 m from A in
+                              four, and 5 m in one, instead of 0 to 18 m. The image no longer
                               lies on the RSLC; see docs/band-b.md (default: off)
   --troposphere on|off        delay of the dry atmosphere (default: on, as RSLC)
   --tec <json>                correct for the ionosphere with a TEC file of NISAR that

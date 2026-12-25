@@ -88,7 +88,7 @@ pulse", and the way it changes the axis on compression), and T confirms it. As
 the pulse length from the start of the receive window.
 
 **The start of `slantRange` appears to be wrong by up to one sample** in products in which the receive window moves: up to 25 m in band B,
-6 m in A at 20 MHz, nothing at 40 MHz. `Channel::range_start_error` infers it from the telemetry; it is used only with
+6 m in A at 20 MHz, nothing at 40 MHz. For B the rule was confirmed by a prediction, for A it is less certain. `Channel::range_start_error` infers it from the telemetry; it is used only with
 `--band-b-alignment empirical`. See [band-b.md](band-b.md).
 
 `UTCtime` could refer to the start or the centre of the pulse. That is a few
