@@ -44,6 +44,10 @@ no cross-section by more than 0.015 dB (A/HH, A/HV and B/HH). The ensembles, in 
 
 (The standard deviation of A/HH along the track is 0.06453 and 0.06449 m, on either side of a rounding.)
 
+Since then, gaps are filled ([gaps.md](gaps.md#corner-reflectors)). The means of A/HH become -0.172 ± 0.061 and
++1.668 ± 0.027 m, those of B/HH -0.188 ± 0.124 and +5.561 ± 0.458 m, and single reflectors in A move by up to 3 cm. All conclusions
+stand. The tables on this page are from before; `--balance gaps` gives them.
+
 ## Repeating it
 
 ```sh

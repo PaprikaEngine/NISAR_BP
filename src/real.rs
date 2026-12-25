@@ -84,8 +84,11 @@ focus options (real data; needs the feature hdf5):
   --range-delay <m>|none      correction of the range axis (default: from the RSLC)
   --troposphere on|off        delay of the dry atmosphere (default: on, as RSLC)
   --timing exact|stop-and-go  (default: exact)
-  --balance gaps|intervals|none   weights for varying pulse intervals, and for
-                              ranges missed while transmitting (default: gaps)
+  --balance resampled|gaps|intervals|none
+                              for varying pulse intervals, and for ranges missed
+                              while transmitting: estimate regular pulses without
+                              gaps, as RSLC products do, or only weights
+                              (default: resampled)
   --min-coverage <0..1>       set pixels seen for a smaller share of the beam to 0
                               (default: 0; the coverage is always written)
   --interpolation <taps>|<factor>x<taps>
@@ -472,7 +475,8 @@ fn setup<'a>(args: &Arguments<'a>) -> Result<Setup<'a>> {
         Some(other) => return Err(invalid("--timing", other)),
     };
     settings.balance = match args.get("--balance") {
-        None | Some("gaps") => Balance::Gaps,
+        None | Some("resampled") => Balance::Resampled,
+        Some("gaps") => Balance::Gaps,
         Some("intervals") => Balance::Intervals,
         Some("none") => Balance::None,
         Some(other) => return Err(invalid("--balance", other)),

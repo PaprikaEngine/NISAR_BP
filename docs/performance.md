@@ -208,6 +208,10 @@ far below the differences from the RSLC. That the steps are the cause was not sh
 it is the pattern or the calibration. At 40 MHz it is 6e-4 rms with all and 4e-6 without them; speed is
 the same as here ([tokyo.md](tokyo.md#speed-and-memory)).
 
+Filling gaps ([gaps.md](gaps.md)) takes 0.03 s in the harbour and 0.12 s for 512 x 4096 pixels at Tokyo. It also
+needs one more segment of pulses at each end of the first block, which for the latter takes 0.4 s to read and
+clean. The wall time grows by 1 %, peak memory by up to 7 %. The figures on this page are from before that.
+
 ## Large images
 
 - The output is written block by block. `NAME.progress` lists the finished blocks;

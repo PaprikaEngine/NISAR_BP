@@ -26,7 +26,7 @@ use nisar_bp::{
     focus::{
         Backend, Balance, Centroid, EchoCache, Focuser, GeographicGrid, Grid, RangeFilter, Settings,
     },
-    geolocation::{ConstantHeight, time_at_sine},
+    geolocation::{Attitude, ConstantHeight, time_at_sine},
     geometry::{SPEED_OF_LIGHT, Timing, Trajectory, Vec3},
     grid::{GroundPatch, LocalFrame, Surface},
     interp::SincInterpolator,
@@ -1687,5 +1687,439 @@ fn image_does_not_depend_on_the_blocks() {
         }
         Err(VulkanError::Unavailable(e)) => eprintln!("SKIPPED the Vulkan part: {e}"),
         Err(e) => panic!("{e}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transmit gaps and varying intervals
+
+/// Intervals between pulses like those of NISAR, in units of the mean one: seven ramps that repeat
+/// after 173 pulses, 423 to 621 us.
+fn staggered_interval(n: usize) -> f64 {
+    let mut n = n % 173;
+    for (length, first) in [
+        (27, 12),
+        (27, 14),
+        (25, 15),
+        (26, 17),
+        (24, 19),
+        (23, 20),
+        (21, 22),
+    ] {
+        if n < length {
+            let step = (f64::from(first) - 0.47 * n as f64).round();
+            return (423.0 + 9.0 * step) / 519.6;
+        }
+        n -= length;
+    }
+    unreachable!()
+}
+
+/// How the pulses are sent and received.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Sending {
+    /// At regular intervals, receiving all the time.
+    Ideal,
+    /// At varying ones.
+    Staggered,
+    /// Also blind while transmitting.
+    Gapped,
+}
+
+/// `n` pulses that see `targets`, given along and across the track of the scene, through a 12 m
+/// antenna, or white noise of unit power if there are none.
+fn staggered_product(n: usize, sending: Sending, targets: &[(f64, f64, Complex64)]) -> Product {
+    let params = RadarParams::default();
+    let chirp = Chirp::new(params.range_bandwidth);
+    let ground = ground(state, params.look_angle);
+    let mut time = MIDDLE - 0.5 * n as f64 / params.prf;
+    let times: Vec<f64> = (0..n)
+        .map(|i| {
+            time += match sending {
+                Sending::Ideal => 1.0,
+                _ => staggered_interval(i),
+            } / params.prf;
+            time
+        })
+        .collect();
+    let positions = times.iter().map(|&t| state(t).position).collect();
+    let trajectory = Trajectory::new(times.clone(), positions);
+    let spacing = params.range_spacing();
+    let ends = [-100.0, 100.0].map(|c| ground.point(0.0, c));
+    let axis = RangeAxis::covering(trajectory.positions(), &ends, spacing, 60);
+    let window = ReceiveWindow::for_axis(&axis, &chirp.replica(SPEED_OF_LIGHT / (2.0 * spacing)));
+    let config = RawSimConfig {
+        wavelength: params.wavelength(),
+        chirp,
+        pattern: AzimuthPattern::UniformAperture { length: 12.0 },
+    };
+    let raw = if targets.is_empty() {
+        let value = |i: usize| {
+            // Two uniform numbers, scrambled as by SplitMix64, to one normal complex number.
+            let uniform = |i: u64| {
+                let z = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+            };
+            let (a, b) = (uniform(2 * i as u64 + 1), uniform(2 * i as u64 + 2));
+            let v = Complex64::from_polar((-(1.0 - a).ln()).sqrt(), 2.0 * PI * b);
+            Complex32::new(v.re as f32, v.im as f32)
+        };
+        let samples = (0..n * window.len).map(value).collect();
+        RawData::new(samples, window, params.wavelength())
+    } else {
+        let targets: Vec<PointTarget> = (targets.iter())
+            .map(|&(along, across, amplitude)| PointTarget {
+                position: ground.point(along, across),
+                amplitude,
+            })
+            .collect();
+        simulate_raw_with(&trajectory, &targets, window, &config, Timing::LightTime)
+    };
+    // Sub-swaths between the pulses that are sent while the echo of this one arrives.
+    let len = window.len;
+    let none = [u32::MAX; 2];
+    let mut valid = vec![vec![none; n]; 4];
+    for i in 0..n {
+        let mut start = 0;
+        let mut used = 0;
+        let mut add = |from: usize, to: usize| {
+            if from < to {
+                valid[used][i] = [from as u32, to as u32];
+                used += 1;
+            }
+        };
+        if sending == Sending::Gapped {
+            for sent in &times[i + 1..(i + 40).min(n)] {
+                let sample = |t: f64| ((t - times[i] - window.start) * window.sample_rate).round();
+                let half = 0.5 * chirp.duration;
+                let (first, last) = (sample(sent - half), sample(sent + half));
+                if last > 0.0 && first < len as f64 {
+                    add(start, first.max(0.0) as usize);
+                    start = last as usize;
+                }
+            }
+        }
+        add(start, len);
+    }
+    Product {
+        valid,
+        cal_type: vec![0; n],
+        pulse_valid: None,
+        phase_correction: None,
+        raw,
+        chirp,
+        times,
+        orbit: (-3..=3)
+            .map(|i| state(MIDDLE + 2.7 + 10.0 * f64::from(i)))
+            .collect(),
+        encoding: Encoding::Single,
+    }
+}
+
+/// Focuses points given along and across the track of the scene.
+fn focus_points(
+    product: &Product,
+    points: &[(f64, f64)],
+    resolution: f64,
+    balance: Balance,
+    backend: &Backend,
+    block: usize,
+) -> Vec<Complex64> {
+    let path = write(product, "staggered");
+    let file = L0bFile::open(path.as_ref()).unwrap();
+    let channel = file.channel(HV).unwrap();
+    let orbit = file.orbit(channel.epoch()).unwrap();
+    let ground = ground(state, RadarParams::default().look_angle);
+    let settings = Settings {
+        azimuth_resolution: resolution,
+        range_filter: RangeFilter::Kaiser(0.0),
+        troposphere: false,
+        balance,
+        ..Settings::nisar(Centroid::Doppler(0.0))
+    };
+    let focuser = Focuser::new(&channel, &orbit, settings).unwrap();
+    let mut cache = EchoCache::new(None);
+    let mut image = Vec::new();
+    for points in points.chunks(block) {
+        let pixels = points.iter().map(|p| ground.point(p.0, p.1)).collect();
+        let prepared = focuser.prepare(&mut cache, pixels).unwrap();
+        let block = focuser.project(backend, prepared).unwrap();
+        assert!(block.coverage.iter().all(|&c| c == 1.0));
+        image.extend(block.image);
+    }
+    image
+}
+
+fn power(image: &[Complex64]) -> f64 {
+    image.iter().map(|v| v.norm_sqr()).sum::<f64>() / image.len() as f64
+}
+
+/// With pulses estimated at regular intervals, a target leaves much less energy far away than
+/// if gaps are only weighted, and keeps its place, amplitude and phase. Blocks and backends agree.
+#[test]
+fn resampled_pulses_lower_the_far_sidelobes() {
+    // The aperture is 4100 pulses, the farthest pixels need 700 more on each side.
+    const N: usize = 5700;
+    const RESOLUTION: f64 = 9.0;
+    let target = [(0.0, 0.0, Complex64::ONE)];
+    // Around the target, then the far sidelobes.
+    let mut points: Vec<(f64, f64)> = (-10..=10).map(|i| (f64::from(i), 0.0)).collect();
+    let near = points.len();
+    points.extend((0..400).map(|i| {
+        let along = 1000.0 + 7.1 * f64::from(i / 2);
+        (if i % 2 == 0 { along } else { -along }, 0.0)
+    }));
+    let focus = |sending, balance| {
+        let product = staggered_product(N, sending, &target);
+        focus_points(&product, &points, RESOLUTION, balance, &Backend::Cpu, 512)
+    };
+    let ideal = focus(Sending::Ideal, Balance::None);
+    let gapped = staggered_product(N, Sending::Gapped, &target);
+    let filled = |backend: &Backend, block| {
+        focus_points(
+            &gapped,
+            &points,
+            RESOLUTION,
+            Balance::Resampled,
+            backend,
+            block,
+        )
+    };
+    let resampled = filled(&Backend::Cpu, 512);
+    let far = |image: &[Complex64]| {
+        let peak = image[near / 2].norm_sqr();
+        10.0 * (power(&image[near..]) / peak).log10()
+    };
+    let weighted = focus(Sending::Gapped, Balance::Gaps);
+    let levels = [&ideal, &weighted, &resampled].map(|image| far(image));
+    println!(
+        "mean of the far sidelobes, dB: none {:.1}, weighted {:.1}, resampled {:.1}",
+        levels[0], levels[1], levels[2]
+    );
+    assert!(levels[1] > levels[0] + 5.0, "gaps must matter");
+    assert!(levels[2] < levels[1] - 4.0);
+
+    let ratio = resampled[near / 2] / ideal[near / 2];
+    let at = |i: usize| resampled[i].norm();
+    let (a, b, c) = (at(near / 2 - 1), at(near / 2), at(near / 2 + 1));
+    let vertex = 0.5 * (a - c) / (a - 2.0 * b + c);
+    println!(
+        "amplitude {:.4}, phase {:+.1e}, off by {vertex:+.4} m",
+        ratio.norm(),
+        ratio.arg()
+    );
+    // What cannot be known in the gaps is missing.
+    assert!((0.97..1.0).contains(&ratio.norm()));
+    assert!(ratio.arg().abs() < 2e-3 && vertex.abs() < 0.01);
+
+    let largest = |image: &[Complex64]| {
+        let off = image.iter().zip(&resampled).map(|(a, b)| (a - b).norm());
+        off.fold(0.0, f64::max) / resampled[near / 2].norm()
+    };
+    let off = largest(&filled(&Backend::Cpu, 40));
+    println!("in small blocks: {off:.1e}");
+    assert!(off < 1e-6);
+    match VulkanBackprojector::new(VulkanConfig::default()) {
+        Ok(vulkan) => {
+            let off = largest(&filled(&Backend::Vulkan(Box::new(vulkan)), 512));
+            println!("Vulkan against the CPU: {off:.1e}");
+            assert!(off < 5e-4);
+        }
+        Err(VulkanError::Unavailable(e)) => eprintln!("SKIPPED the Vulkan part: {e}"),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// Gaps are filled around the centroid that follows from the attitude, too.
+#[test]
+fn resampled_pulses_with_the_centroid_of_the_attitude() {
+    // The y axis of the antenna along the velocity, z to the ground on the left.
+    let rotation = |time: f64| {
+        let s = state(time);
+        let y = s.velocity.normalized();
+        let down = (-s.position - y * -s.position.dot(y)).normalized();
+        let look = RadarParams::default().look_angle;
+        let z = down * look.cos() + y.cross(down) * look.sin();
+        let x = y.cross(z);
+        // Of the rotation with these columns: a multiple of the quaternion, from its largest part.
+        let rows = [
+            [1.0 + x.x + y.y + z.z, y.z - z.y, z.x - x.z, x.y - y.x],
+            [y.z - z.y, 1.0 + x.x - y.y - z.z, y.x + x.y, z.x + x.z],
+            [z.x - x.z, y.x + x.y, 1.0 - x.x + y.y - z.z, z.y + y.z],
+            [x.y - y.x, z.x + x.z, z.y + y.z, 1.0 - x.x - y.y + z.z],
+        ];
+        let best = (0..4).max_by(|&a, &b| rows[a][a].total_cmp(&rows[b][b]));
+        let q = rows[best.unwrap()];
+        let norm = q.iter().map(|v| v * v).sum::<f64>().sqrt();
+        (time, q.map(|v| v / norm))
+    };
+    let times = (-8..=8).map(|i| rotation(MIDDLE + f64::from(i)));
+    let attitude = Attitude::new(times.collect()).unwrap();
+    let axis = attitude.azimuth_axis(MIDDLE).unwrap();
+    assert!(axis.distance(state(MIDDLE).velocity.normalized()) < 1e-9);
+
+    let orbit = Orbit::new(staggered_product(16, Sending::Ideal, &[]).orbit).unwrap();
+    let origin = ground(state, RadarParams::default().look_angle).point(0.0, 0.0);
+    let image = |sending, name: &str, centroid| {
+        let product = staggered_product(4800, sending, &[(0.0, 0.0, Complex64::ONE)]);
+        let path = write(&product, name);
+        let channel = L0bFile::open(path.as_ref()).unwrap().channel(HV).unwrap();
+        let settings = Settings {
+            azimuth_resolution: 9.0,
+            range_filter: RangeFilter::Kaiser(0.0),
+            troposphere: false,
+            ..Settings::nisar(centroid)
+        };
+        assert_eq!(settings.balance, Balance::Resampled);
+        let focuser = Focuser::new(&channel, &orbit, settings).unwrap();
+        focuser.focus(&Backend::Cpu, &[origin]).unwrap().image[0]
+    };
+    // The beam 0.1 degrees ahead, 53 Hz.
+    let boresight = 0.1f64.to_radians();
+    let ahead = Centroid::Attitude {
+        attitude,
+        boresight,
+    };
+    let from_attitude = image(Sending::Gapped, "attitude", ahead);
+    let speed = state(MIDDLE).velocity.norm();
+    let hertz = 2.0 * speed * boresight.sin() / RadarParams::default().wavelength();
+    let given = image(Sending::Gapped, "attitude", Centroid::Doppler(hertz));
+    // Without gaps, for the loss by the pattern of the antenna.
+    let whole = image(Sending::Ideal, "attitude_whole", Centroid::Doppler(hertz));
+    println!("{from_attitude:.5}, given {given:.5}, without gaps {whole:.5}");
+    assert!((from_attitude - given).norm() < 1e-4);
+    assert!((given / whole - 1.0).norm() < 0.02);
+}
+
+/// The table of `docs/gaps.md`: far sidelobes, noise, and dark ground near a very bright target, at the
+/// resolution of RSLC products. Takes some minutes, so only on demand:
+/// `cargo test --release --features hdf5 --test l0b table_of_gaps -- --ignored --nocapture`.
+#[test]
+#[ignore = "slow, and prints numbers only"]
+fn table_of_gaps() {
+    const N: usize = 12_000;
+    const RESOLUTION: f64 = 6.0;
+    let db = |ratio: f64| 10.0 * ratio.log10();
+    let cases = [
+        ("no gaps, regular", Sending::Ideal, Balance::None),
+        ("no gaps, varying, none", Sending::Staggered, Balance::None),
+        (
+            "no gaps, varying, intervals",
+            Sending::Staggered,
+            Balance::Intervals,
+        ),
+        (
+            "no gaps, varying, resampled",
+            Sending::Staggered,
+            Balance::Resampled,
+        ),
+        ("gaps, none", Sending::Gapped, Balance::None),
+        ("gaps, intervals", Sending::Gapped, Balance::Intervals),
+        ("gaps, gaps", Sending::Gapped, Balance::Gaps),
+        ("gaps, resampled", Sending::Gapped, Balance::Resampled),
+    ];
+    // The target: a fine cut through it, and samples of what is far away.
+    let mut points: Vec<(f64, f64)> = (-300..=300).map(|i| (0.1 * f64::from(i), 0.0)).collect();
+    let fine = points.len();
+    let cut = |i: i32| (f64::from(i) * 2.1, 0.0);
+    points.extend((-4300..=4300).map(cut));
+    // Dark ground beside it, with scatterers of random phase; 1000 on 200 m by 60 m, 2 km away.
+    // The target is 60 dB brighter than a pixel of it.
+    const DARK: (f64, f64) = (2000.0, 0.0);
+    let speckle: Vec<(f64, f64, Complex64)> = (0..1000)
+        .map(|i| {
+            let place = |k: usize, size: f64| size * (noise(3 * i + k) - 0.5);
+            let value = Complex64::cis(2.0 * PI * noise(3 * i + 2));
+            (DARK.0 + place(0, 200.0), DARK.1 + place(1, 60.0), value)
+        })
+        .collect();
+    let dark: Vec<(f64, f64)> = (0..400)
+        .map(|i| {
+            (
+                DARK.0 + 4.0 * f64::from(i % 40 - 20),
+                4.0 * f64::from(i / 40 - 5),
+            )
+        })
+        .collect();
+    let dust: Vec<(f64, f64)> = (0..8000)
+        .map(|i| (6.0 * f64::from(i / 4 - 1000), 24.0 * f64::from(i % 4)))
+        .collect();
+    let mut truth = Vec::new();
+    let mut strength = 0.0;
+    let mut quiet = 0.0;
+    println!(
+        "| | amplitude | phase | place | width | PSLR | ISLR | far energy | highest beyond 500 m | noise | dark ground: coherence, power |"
+    );
+    let mut reference = Complex64::ONE;
+    for (name, sending, balance) in cases {
+        let focus = |targets: &[(f64, f64, Complex64)], points: &[(f64, f64)]| {
+            let product = staggered_product(N, sending, targets);
+            focus_points(
+                &product,
+                points,
+                RESOLUTION,
+                balance,
+                &Backend::Cpu,
+                1 << 20,
+            )
+        };
+        let image = focus(&[(0.0, 0.0, Complex64::ONE)], &points);
+        let (cut, all) = image.split_at(fine);
+        let level: Vec<f64> = cut.iter().map(|v| v.norm_sqr()).collect();
+        let top = (0..fine)
+            .max_by(|&a, &b| level[a].total_cmp(&level[b]))
+            .unwrap();
+        let (a, b, c) = (level[top - 1], level[top], level[top + 1]);
+        let vertex = 0.1 * (top as f64 - 300.0 + 0.5 * (a - c) / (a - 2.0 * b + c));
+        // The main lobe ends at the first minimum on either side.
+        let right = (top..fine - 1).find(|&i| level[i + 1] > level[i]).unwrap();
+        let left = (1..=top).rev().find(|&i| level[i - 1] > level[i]).unwrap();
+        let half = level.iter().filter(|&&v| v > 0.5 * b).count() as f64 * 0.1;
+        let sides = || level[..left].iter().chain(&level[right + 1..]);
+        let pslr = sides().copied().fold(0.0, f64::max) / b;
+        let main: f64 = level[left..=right].iter().sum::<f64>() * 0.1;
+        let from = |least: f64| -> Vec<f64> {
+            let far = (points[fine..].iter().zip(all)).filter(|(p, _)| p.0.abs() > least);
+            far.map(|(_, v)| v.norm_sqr()).collect()
+        };
+        let far = from(130.0);
+        let near: f64 = sides().sum::<f64>() * 0.1;
+        let islr = (near + from(30.0).iter().sum::<f64>() * 2.1) / main;
+        let highest = from(500.0).iter().copied().fold(0.0, f64::max) / b;
+        let far = far.iter().sum::<f64>() * 2.1 / main;
+        if sending == Sending::Ideal {
+            reference = image[300];
+        }
+        let ratio = image[300] / reference;
+
+        let grey = power(&focus(&[], &dust));
+        if sending == Sending::Ideal {
+            quiet = grey;
+        }
+        // The amplitude of the target that makes it 60 dB brighter.
+        let ground = focus(&speckle, &dark);
+        if sending == Sending::Ideal {
+            strength = (power(&ground) * 10f64.powf(6.0)).sqrt() / reference.norm();
+        }
+        let around: Vec<Complex64> = focus(&[(0.0, 0.0, Complex64::from(strength))], &dark);
+        let sum: Vec<Complex64> = ground.iter().zip(&around).map(|(a, b)| a + b).collect();
+        if sending == Sending::Ideal {
+            truth = sum.clone();
+        }
+        let product: Complex64 = sum.iter().zip(&truth).map(|(a, b)| a * b.conj()).sum();
+        let coherence = product.norm() / sum.len() as f64 / (power(&sum) * power(&truth)).sqrt();
+        println!(
+            "| {name} | {:+.3} dB | {:+.4} | {vertex:+.4} m | {half:.1} m | {:.1} dB | {:.1} dB | {:.1} dB | {:.1} dB | {:+.2} dB | {coherence:.3}, {:+.2} dB |",
+            20.0 * ratio.norm().log10(),
+            ratio.arg(),
+            db(pslr),
+            db(islr),
+            db(far),
+            db(highest),
+            db(grey / quiet),
+            db(power(&sum) / power(&truth)),
+        );
     }
 }

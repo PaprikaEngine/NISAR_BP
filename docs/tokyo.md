@@ -21,6 +21,10 @@ It focuses, with ancillary files only (`MOE`, `NRP`, `EXT_CAL_05`, `ANTPAT`, `IN
 lower by 0.01 and the power higher by 0.1 dB, most of which follows from how each processor
 treats gaps.
 
+**Since then gaps are filled as isce3 does, and the coherence is 0.999**, everywhere closer to the RSLC than below:
+[gaps.md](gaps.md) has the tables. Unless stated otherwise the numbers on this page are from before, which
+`--balance gaps` still gives.
+
 One error of ours was found: at 40 MHz images were displaced by one sample, 3.12 m in slant
 range. It is fixed. `--rfi on` harms this scene at Tokyo and is indispensable elsewhere in the
 same file; see "Interference".
@@ -83,7 +87,7 @@ From its `metadata/processingInformation`, run configuration included:
 | Troposphere | `tsx`, for each pixel | the same, **now for each pixel too** |
 | Interference | tone-rank, 512 x 1024, 0.0005; calibration tone removed | the same |
 | Terrain | "Modified Copernicus for NISAR" 1.3, biquintic | Copernicus GLO-30 + EGM2008 |
-| Pulses | regridded to a uniform interval (`BLU`), which fills gaps | **as they are**, weighted |
+| Pulses | regridded to a uniform interval (`BLU`), which fills gaps | **as they are**, weighted; the same as isce3 since |
 | Range interpolation | Knab, 9 samples | 6 taps on a finer grid |
 | Program | isce3 0.25.21, r05.03.5 | |
 
@@ -169,8 +173,9 @@ what is measured is 0.99 (in dB), and the prediction is 1.7 dB too low, with a s
   are as good as in other places, so the treatment of the move is right.
 - The 5 % of the power that is too much is in part this energy. Of the +0.12 to +0.2 dB on point
   targets, 0.10 dB is predicted.
-- **This is a weakness of ours, not of the RSLC.** Regridding would bring the far sidelobes down
-  by 4.6 dB. It has not been written.
+- **This was a weakness of ours, not of the RSLC.** Regridding brings the far sidelobes down
+  by 4.6 dB by this calculation. It is done now, and the difference is gone but for 0.001 to 0.003 in coherence:
+  [gaps.md](gaps.md). That confirms the explanation.
 
 ## The error: length of the replica
 
@@ -406,6 +411,8 @@ narrower.
 - With the next brightest target as the source (line 33683), the prediction is 5 to 11 dB too weak and the blobs
   too narrow. Azimuth ambiguities would be 28 km away from their source. They are there with and without removal of interference, so they are no residue of that.
 
+With gaps filled, ours are the same as those of the RSLC ([gaps.md](gaps.md#the-blobs-on-the-river)).
+
 The halo along track of the yard probably has the same cause in part; removal of interference adds to it.
 
 ## Speed and memory
@@ -461,13 +468,15 @@ Unexplained:
   range against 1.7 m for A, and A and B differ by 3.8 m instead of 7.3 m: [reflectors.md](reflectors.md).
 - The offset between HH and HV along track. It is in the RSLC as well.
 - The cause of the difference between the halves of the beam, as above.
-- 0.05 to 0.1 dB of the power of point targets, of 0.12 to 0.2 dB.
-- 1.7 dB (HH) and 2.6 dB (HV) of the difference from the RSLC, beyond what the gaps predict; more where the
-  window moves. Receiver noise and interference are not in the prediction.
+
+Explained since, by filling the gaps ([gaps.md](gaps.md)):
+
+- The power of point targets, 0.12 to 0.2 dB too high: 0.02 to 0.04 dB are left.
+- The difference from the RSLC, 1.7 dB (HH) and 2.6 dB (HV) more than predicted from the gaps: it went with
+  them, so the prediction was too low, not its cause wrong.
 
 Known and not done:
 
-- **Filling gaps** as isce3 does, which would lower the far sidelobes by 4.6 dB.
 - Telling bright echoes from interference. isce3 does not, either.
 
 Not verified:

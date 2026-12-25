@@ -23,7 +23,10 @@
 //! varying intervals each pulse has to count in proportion to the interval it stands
 //! for. While the radar transmits it cannot receive, so each pulse also lacks some
 //! stretches of range. With varying intervals these are elsewhere in each pulse, and
-//! the neighbours can stand in for what is lost; see [`Balance`].
+//! the neighbours can stand in for what is lost; see [`Balance`]. With
+//! [`Balance::Resampled`] they do so before range compression: pulses at regular intervals are
+//! estimated from those recorded ([`crate::regrid`]), and all that follows, the backends
+//! included, sees only these.
 //!
 //! # Blocks and pulses
 //!
@@ -60,14 +63,17 @@ use crate::{
     bp_vulkan::VulkanBackprojector,
     data::{RangeAxis, RangeCompressedData},
     geolocation::{
-        Attitude, Heights, LookSide, dry_troposphere, locate_zero_doppler_line, time_at_sine,
+        Attitude, ConstantHeight, Heights, LookSide, dry_troposphere, locate_zero_doppler_line,
+        time_at_sine,
     },
     geometry::{SPEED_OF_LIGHT, Timing, Trajectory, Vec3},
     interp::{Interpolation, SincInterpolator},
-    l0b::{Channel, L0bError, ReadOptions, complement},
+    l0b::{Channel, L0bError, RawBlock, ReadOptions, complement},
     orbit::{DenseOrbit, Ephemeris, Geodetic, Orbit, OrbitError, StateVector, WGS84},
+    pointing::Geometry,
     profile::Profile,
-    rangecomp::{Compressed, Compressor, Replica, SpectralWindow, nisar_half_length},
+    rangecomp::{Compressed, Compressor, RawData, Replica, SpectralWindow, nisar_half_length},
+    regrid::{Autocorrelation, NISAR_ANTENNA_LENGTH, Recorded, neighbours, resample},
     rfi::Cleaning,
     rslc::{DopplerTable, RadarGrid},
     sim::RangeWindow,
@@ -166,8 +172,11 @@ pub enum Balance {
     /// By the interval between pulses.
     Intervals,
     /// Also raises, at each range, the pulses next to those that were blind there.
-    #[default]
     Gaps,
+    /// Estimates pulses at regular intervals and without gaps from those recorded, as NISAR's
+    /// RSLC products do; see [`crate::regrid`]. All of them count the same.
+    #[default]
+    Resampled,
 }
 
 /// How to focus.
@@ -320,7 +329,8 @@ pub struct Block {
     pub image: Vec<Complex64>,
     /// See the module docs; 0 to 1.
     pub coverage: Vec<f32>,
-    /// Pulses read, and those of them that hold echoes.
+    /// Pulses needed, and those of them that hold echoes. With [`Balance::Resampled`] these
+    /// are the ones at regular intervals.
     pub pulses: Range<usize>,
     pub used_pulses: usize,
     /// Range samples read.
@@ -363,12 +373,15 @@ pub struct EchoCache {
     /// To read in the first place, even if a block needs less.
     hint: Option<Range<usize>>,
     window: Range<usize>,
-    /// Numbers of the pulses with echoes in the window.
+    /// Numbers of the pulses with echoes in the window, among [`Focuser::sent`].
     kept: Vec<usize>,
     /// For the window.
     compressor: Option<Compressor>,
     /// By number of the first pulse over [`SEGMENT`].
     segments: BTreeMap<usize, Segment>,
+    /// For [`Balance::Resampled`], raw pulses near the last segment made, by number of the
+    /// first over [`SEGMENT`].
+    raw: BTreeMap<usize, RawBlock>,
 }
 
 /// Some columns of a grid; see [`Focuser::strips`].
@@ -402,7 +415,8 @@ impl EchoCache {
     /// Bytes held.
     pub fn bytes(&self) -> usize {
         let samples = self.segments.values().map(|s| s.samples.capacity());
-        samples.sum::<usize>() * size_of::<Complex32>()
+        let raw = (self.raw.values()).map(|b| b.raw.n_pulses() * b.raw.window().len);
+        (samples.sum::<usize>() + raw.sum::<usize>()) * size_of::<Complex32>()
     }
 }
 
@@ -431,6 +445,11 @@ pub struct Focuser<'a> {
     echo_samples: Vec<Vec<Range<usize>>>,
     /// Mean interval of all pulses, s.
     interval: f64,
+    /// When the pulses that are back-projected were sent: those of the channel, or with
+    /// [`Balance::Resampled`] as many at regular intervals.
+    sent: Vec<f64>,
+    /// For [`Balance::Resampled`], the Doppler centroid of the whole beam.
+    centroids: Option<DopplerTable>,
 }
 
 /// Samples of the beam at which coverage is checked.
@@ -460,6 +479,14 @@ impl<'a> Focuser<'a> {
         let times = channel.times();
         // Apertures of pixels at the edge of the data begin some seconds outside them.
         let dense = DenseOrbit::new(orbit, recorded.0 - 5.0, recorded.1 + 5.0)?;
+        let interval = (times[times.len() - 1] - times[0]) / (times.len() - 1).max(1) as f64;
+        let (sent, centroids) = if settings.balance == Balance::Resampled {
+            let regular = |k: usize| times[0] + k as f64 * interval;
+            let table = centroids(channel, orbit, &settings.centroid, recorded)?;
+            ((0..times.len()).map(regular).collect(), Some(table))
+        } else {
+            (times.to_vec(), None)
+        };
         Ok(Self {
             channel,
             orbit,
@@ -468,7 +495,9 @@ impl<'a> Focuser<'a> {
             dense,
             recorded,
             echo_samples: valid,
-            interval: (times[times.len() - 1] - times[0]) / (times.len() - 1).max(1) as f64,
+            interval,
+            sent,
+            centroids,
         })
     }
 
@@ -642,7 +671,12 @@ impl<'a> Focuser<'a> {
         let bytes = |need: &(Range<usize>, usize)| {
             let samples = need.0.len() * self.settings.interpolation.factor();
             // Segments at both ends are only partly used.
-            (need.1 + 2 * SEGMENT) * samples * size_of::<Complex32>()
+            let raw = match self.settings.balance {
+                // At most three segments at a time.
+                Balance::Resampled => 3 * SEGMENT * need.0.len(),
+                _ => 0,
+            };
+            ((need.1 + 2 * SEGMENT) * samples + raw) * size_of::<Complex32>()
         };
         let fits = |width: &usize| {
             needs
@@ -692,7 +726,7 @@ impl<'a> Focuser<'a> {
     /// Pulses during any of the apertures, with a few more on either side.
     fn pulses(&self, apertures: &[(f64, f64)]) -> Range<usize> {
         let (first, last) = hull(apertures);
-        let times = self.channel.times();
+        let times = &self.sent;
         let begin = times.partition_point(|&t| t < first).saturating_sub(8);
         let end = (times.partition_point(|&t| t <= last) + 8).min(times.len());
         begin..end
@@ -993,6 +1027,7 @@ impl<'a> Focuser<'a> {
         let covered = cache.window.start <= samples.start && samples.end <= cache.window.end;
         if !covered {
             cache.segments.clear();
+            cache.raw.clear();
             // Not less than before, for blocks further on to fit in as well.
             let known = cache.hint.take();
             cache.window = match known {
@@ -1002,19 +1037,25 @@ impl<'a> Focuser<'a> {
             };
             cache.window.end = cache.window.end.min(self.channel.n_samples());
             let window = &cache.window;
-            let echoes = |n: &usize| {
-                let ranges = self.echo_samples[*n].iter();
+            let echoes = |n: usize| {
+                let ranges = self.echo_samples[n].iter();
                 ranges
                     .map(|r| (r.start.max(window.start), r.end.min(window.end)))
                     .any(|r| r.0 < r.1)
             };
-            cache.kept = (0..self.channel.n_pulses()).filter(echoes).collect();
+            cache.kept = (0..self.sent.len())
+                .filter(|&n| match self.settings.balance {
+                    Balance::Resampled => self.sources(n..n + 1).any(echoes),
+                    _ => echoes(n),
+                })
+                .collect();
             cache.compressor = Some(profile.time("range compression", || {
                 self.compressor(cache.window.clone())
             })?);
         }
         let needed = pulses.start / SEGMENT..(pulses.end - 1) / SEGMENT + 1;
         cache.segments.retain(|i, _| needed.contains(i));
+        cache.raw.retain(|i, _| needed.contains(i));
         for i in needed {
             if !cache.segments.contains_key(&i) {
                 let segment = self.segment(i, cache, profile)?;
@@ -1048,13 +1089,12 @@ impl<'a> Focuser<'a> {
         Ok(compressor.upsampling(self.settings.interpolation))
     }
 
-    /// Reads, compresses and weights segment `i`.
-    fn segment(&self, i: usize, cache: &EchoCache, profile: &mut Profile) -> Result<Segment> {
-        let (window, kept) = (&cache.window, &cache.kept);
-        let end = ((i + 1) * SEGMENT).min(self.channel.n_pulses());
+    /// Makes segment `i`: reads or estimates its pulses, compresses and weights them.
+    fn segment(&self, i: usize, cache: &mut EchoCache, profile: &mut Profile) -> Result<Segment> {
+        let end = ((i + 1) * SEGMENT).min(self.sent.len());
         let pulses = i * SEGMENT..end;
-        let first = kept.partition_point(|&n| n < pulses.start);
-        let last = kept.partition_point(|&n| n < pulses.end);
+        let first = cache.kept.partition_point(|&n| n < pulses.start);
+        let last = cache.kept.partition_point(|&n| n < pulses.end);
         let segment = |len, samples| Segment {
             first,
             len,
@@ -1063,19 +1103,14 @@ impl<'a> Focuser<'a> {
         if first == last {
             return Ok(segment(0, Vec::new()));
         }
-        let block = match &self.settings.cleaning {
-            Some(cleaning) => profile.time("read and clean", || {
-                cleaning.read(self.channel, pulses.clone(), window.clone())
-            }),
-            None => profile.time("read", || {
-                let valid = &self.echo_samples[pulses.clone()];
-                let options = ReadOptions::default();
-                self.channel
-                    .read_valid(pulses.clone(), window.clone(), options, valid)
-            }),
-        }?;
+        let raw = if self.settings.balance == Balance::Resampled {
+            self.resampled(pulses.clone(), cache, profile)?
+        } else {
+            self.read(pulses.clone(), &cache.window, profile)?.raw
+        };
+        let (window, kept) = (&cache.window, &cache.kept);
         let compressor = cache.compressor.as_ref().expect("made with the window");
-        let compressed = profile.time("range compression", || compressor.compress(&block.raw));
+        let compressed = profile.time("range compression", || compressor.compress(&raw));
         let mut samples = profile.time("balance", || {
             let invalid = |n: usize| {
                 if pulses.contains(&n) {
@@ -1088,7 +1123,7 @@ impl<'a> Focuser<'a> {
                 compressed: &compressed,
                 pulses: &pulses,
                 kept,
-                times: self.channel.times(),
+                times: &self.sent,
                 interval: self.interval,
                 how: self.settings.balance,
             }
@@ -1098,6 +1133,104 @@ impl<'a> Focuser<'a> {
             self.correct(&kept[first..last], window.start, &mut samples);
         });
         Ok(segment(compressed.data.range_axis().len, samples))
+    }
+
+    /// Reads recorded `pulses`, and cleans them if asked to.
+    fn read(
+        &self,
+        pulses: Range<usize>,
+        window: &Range<usize>,
+        profile: &mut Profile,
+    ) -> Result<RawBlock> {
+        let block = match &self.settings.cleaning {
+            Some(cleaning) => profile.time("read and clean", || {
+                cleaning.read(self.channel, pulses, window.clone())
+            }),
+            None => profile.time("read", || {
+                let valid = &self.echo_samples[pulses.clone()];
+                let options = ReadOptions::default();
+                self.channel
+                    .read_valid(pulses, window.clone(), options, valid)
+            }),
+        }?;
+        Ok(block)
+    }
+
+    /// Of the echoes along the track at time `t`.
+    fn correlation(&self, t: f64) -> Autocorrelation {
+        // The dense orbit covers more than this.
+        let state = self.dense.state(t.clamp(self.recorded.0, self.recorded.1));
+        let speed = state.map_or(f64::NAN, |s| s.velocity.norm());
+        Autocorrelation::new(NISAR_ANTENNA_LENGTH, speed)
+    }
+
+    /// Recorded pulses from which `pulses` at regular intervals are estimated.
+    fn sources(&self, pulses: Range<usize>) -> Range<usize> {
+        let near = |n: usize| {
+            let t = self.sent[n];
+            neighbours(self.channel.times(), t, self.correlation(t).reach)
+        };
+        near(pulses.start).start..near(pulses.end - 1).end
+    }
+
+    /// Estimates `pulses` at regular intervals in the window of the cache, which keeps the raw
+    /// pulses that the next ones may need.
+    fn resampled(
+        &self,
+        pulses: Range<usize>,
+        cache: &mut EchoCache,
+        profile: &mut Profile,
+    ) -> Result<RawData> {
+        let sources = self.sources(pulses.clone());
+        let needed = sources.start / SEGMENT..sources.end.div_ceil(SEGMENT);
+        cache.raw.retain(|i, _| needed.contains(i));
+        for i in needed {
+            if !cache.raw.contains_key(&i) {
+                let end = ((i + 1) * SEGMENT).min(self.channel.n_pulses());
+                let block = self.read(i * SEGMENT..end, &cache.window, profile)?;
+                cache.raw.insert(i, block);
+            }
+        }
+        let (window, raw) = (&cache.window, &cache.raw);
+        Ok(profile.time("fill gaps", || {
+            let recorded = |n: usize| {
+                let block = &raw[&(n / SEGMENT)].raw;
+                Recorded {
+                    time: self.channel.times()[n],
+                    samples: block.pulse(n % SEGMENT),
+                    invalid: block.invalid(n % SEGMENT),
+                }
+            };
+            let table = self.centroids.as_ref().expect("made in `new`");
+            // As in isce3, that at the range where the sample would be the start of an echo.
+            let doppler =
+                |t: f64, i: usize| table.value(t, self.channel.slant_range(window.start + i));
+            let times: Vec<(f64, Autocorrelation)> = (self.sent[pulses].iter())
+                .map(|&t| (t, self.correlation(t)))
+                .collect();
+            let sent = self.channel.times();
+            let (samples, unknown) = resample(&times, window.len(), sent, &recorded, &doppler);
+            let receive = self.channel.receive_window(window.start, window.len());
+            let mut raw = RawData::new(samples, receive, self.wavelength());
+            for (n, ranges) in unknown.iter().enumerate() {
+                raw.set_invalid(n, ranges);
+            }
+            raw
+        }))
+    }
+
+    /// The recorded pulse with echoes that is nearest to pulse `n` of [`Self::sent`].
+    fn nearest(&self, n: usize) -> usize {
+        if self.settings.balance != Balance::Resampled {
+            return n;
+        }
+        let times = self.channel.times();
+        let t = self.sent[n];
+        let echoes = |n: &usize| !self.echo_samples[*n].is_empty();
+        let distance =
+            |a: &usize, b: &usize| (times[*a] - t).abs().total_cmp(&(times[*b] - t).abs());
+        let near = self.sources(n..n + 1).filter(echoes).min_by(distance);
+        near.unwrap_or(n)
     }
 
     /// Divides compressed `pulses`, which start at raw sample `start`, by the pattern of
@@ -1112,7 +1245,7 @@ impl<'a> Focuser<'a> {
         let near = self.range_of_lag(start);
         let spacing = self.spacing() / self.settings.interpolation.factor() as f64;
         if let Some(pattern) = &self.settings.pattern {
-            let sent = pulses.iter().map(|&n| (n, self.channel.times()[n]));
+            let sent = pulses.iter().map(|&n| (self.nearest(n), self.sent[n]));
             let sent: Vec<(usize, f64)> = sent.collect();
             pattern.remove(&sent, (near, spacing), echoes);
         }
@@ -1143,7 +1276,7 @@ impl<'a> Focuser<'a> {
         };
         let times: Vec<f64> = cache.kept[kept.clone()]
             .iter()
-            .map(|&n| self.channel.times()[n])
+            .map(|&n| self.sent[n])
             .collect();
         let factor = self.settings.interpolation.factor();
         let len = factor * (samples.len() - self.replica_len()?) + 1;
@@ -1185,6 +1318,50 @@ fn mean_interval(times: &[f64], (first, last): (f64, f64)) -> Option<f64> {
     Some((to - from) / (n - 1) as f64)
 }
 
+/// `centroid` over the time and the ranges of the channel, for [`Balance::Resampled`]. Errors
+/// matter little: it only has to be well within the Doppler spectrum. So the ground is the
+/// ellipsoid.
+fn centroids(
+    channel: &Channel,
+    orbit: &Orbit,
+    centroid: &Centroid,
+    recorded: (f64, f64),
+) -> Result<DopplerTable> {
+    let ends = |i| channel.slant_range(i);
+    let ranges = (ends(0), ends(channel.n_samples().max(2) - 1));
+    let (attitude, boresight) = match centroid {
+        Centroid::Table(table) => return Ok(table.clone()),
+        Centroid::Doppler(hertz) => {
+            let ranges = vec![ranges.0, ranges.1];
+            // One value, wherever it is asked for.
+            let table = DopplerTable::new(vec![0.0, 1.0], ranges, vec![*hertz; 4]);
+            return table.ok_or_else(|| FocusError::Geometry("no samples".into()));
+        }
+        Centroid::Attitude {
+            attitude,
+            boresight,
+        } => (attitude, *boresight),
+    };
+    let state = orbit.state(recorded.0)?;
+    let [_, _, forward] = attitude
+        .axes(recorded.0)
+        .ok_or_else(|| FocusError::Geometry(format!("no attitude at {} s", recorded.0)))?;
+    let left = state.position.cross(state.velocity);
+    let geometry = Geometry {
+        orbit,
+        attitude,
+        side: if forward.dot(left) > 0.0 {
+            LookSide::Left
+        } else {
+            LookSide::Right
+        },
+        ground: &ConstantHeight(0.0),
+        wavelength: SPEED_OF_LIGHT / channel.centre_frequency(),
+    };
+    let table = geometry.doppler_centroid(recorded, ranges, boresight);
+    table.map_err(FocusError::Geometry)
+}
+
 /// First start and last end.
 fn hull(apertures: &[(f64, f64)]) -> (f64, f64) {
     let first = apertures.iter().map(|a| a.0).fold(f64::MAX, f64::min);
@@ -1214,7 +1391,7 @@ impl Balancer<'_> {
     /// Interval that the pulse at position `k` of `kept` stands for: half way to the
     /// neighbours on both sides.
     fn weight(&self, k: usize) -> f32 {
-        if self.how == Balance::None {
+        if matches!(self.how, Balance::None | Balance::Resampled) {
             return 1.0;
         }
         let (before, after) = (k.saturating_sub(1), (k + 1).min(self.kept.len() - 1));

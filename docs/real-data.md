@@ -6,6 +6,9 @@ agrees with the RSLC**: across the whole swath the phase is within 0.01 rad and,
 everything was recorded, the power within 0.2 dB, without any constant or slope taken off, and the coherence is 0.97 to
 0.98 over the sea and 0.97 to 0.99 over land. Nothing was fitted to the RSLC.
 
+**Since gaps are filled as isce3 does, the coherence is 0.998 to 0.999** in all of these places: [gaps.md](gaps.md).
+The tables below are from before, except where stated; `--balance gaps` still gives those images.
+
 This is agreement with isce3, whose formulas and calibration files are used, not proof
 of absolute accuracy: no surveyed target is in the scene. See "Open".
 
@@ -55,6 +58,7 @@ Changed since the first version:
 - `--doppler attitude` tabulates the centroid as isce3 does, for the azimuth *angle* 0.9°
   in the frame of the antenna instead of a cone around its axis, and uses the attitude of
   the RSLC if one is given, instead of always that of the L0B.
+- Gaps are filled, and pulses are at regular intervals, before anything else: `--balance resampled`. See [gaps.md](gaps.md).
 - The atmospheric delay, the beam and the compensation of the pulse density are those of each
   pixel instead of each block. See "With a delay for each pixel" below.
 - The default interpolation is `2x6` instead of 32 taps, which changes images slightly;
@@ -314,8 +318,9 @@ Each line is the harbour patch with one setting changed, before the corrections 
   aperture of a pixel lies about 2.3 s before its zero-Doppler time.
 - **Beam and window.** The RSLC is focused to 6 m along track without a window, and
   in range with a replica tapered by a Kaiser window of 1.6.
-- **Pulse intervals and gaps.** Without the corrections above, weighting pulses hardly
-  mattered. With them, the default `gaps` is the best of the three (harbour, A/HH):
+- **Pulse intervals and gaps.** The default is now `resampled`, which estimates regular pulses without gaps: 0.9994 in
+  coherence here ([gaps.md](gaps.md)). Of the three ways to weight the recorded pulses, `gaps` is the best
+  (harbour, A/HH; without the corrections above it hardly mattered):
 
   | `--balance` | Amplitude, coherent part | Difference from the RSLC, relative power | Coherence |
   |---|---|---|---|
@@ -390,14 +395,12 @@ at L band the latter can be metres.
 
 ## Open
 
-Unexplained:
-
-- 0.012 m along track over land, 0.3 % of a pixel.
-
-Explained since, in [tokyo.md](tokyo.md#why-the-coherence-is-098-and-not-1):
+Resolved since: filling the gaps ([gaps.md](gaps.md)) brought the coherence to 0.998 to 0.999, the HV amplitude over the sea to
+within 0.01 dB, and the 0.012 m along track over land, which were unexplained, to 0.004 m. The reasons,
+in [tokyo.md](tokyo.md#why-the-coherence-is-098-and-not-1):
 
 - A coherence of 0.98 instead of 1. isce3 resamples the pulses to a uniform interval (`BLU`) and fills
-  the gaps thereby, while we back-project the pulses as they are. From pulse times and gaps
+  the gaps thereby, while we back-projected the pulses as they are. From pulse times and gaps
   alone this predicts 0.990 for clutter and 0.971 for receiver noise.
 - In HV over the sea the coherent part of our amplitude is up to 0.3 dB below the RSLC's. HV over the
   sea is largely noise, for which the same calculation gives -0.4 dB, against -0.1 dB for clutter.

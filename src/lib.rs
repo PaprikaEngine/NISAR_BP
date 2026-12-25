@@ -59,6 +59,7 @@ pub mod profile;
 pub mod rangecomp;
 pub mod raw_sim;
 pub mod reflectors;
+pub mod regrid;
 pub mod rfi;
 #[cfg(feature = "hdf5")]
 pub mod rslc;

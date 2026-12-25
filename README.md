@@ -17,9 +17,11 @@ Back-projection processing for NISAR, written in Rust with Vulkan (ash).
 - Focuses real NISAR L0B products, on a map or radar grid, with the public orbit,
   attitude, antenna and calibration files ([docs/ancillary.md](docs/ancillary.md)).
   Removes interference and the calibration tone, if asked to. On one acquisition the
-  complex image agrees with the official RSLC product to 0.02 m, 0.01 rad and 0.2 dB, with
-  a coherence of 0.98 over the sea and 0.99 over land: [docs/real-data.md](docs/real-data.md).
-  So does a second one, of Tokyo at 40 MHz, with 0.98 over the city: [docs/tokyo.md](docs/tokyo.md).
+  complex image agrees with the official RSLC product to 0.01 m, 0.01 rad and 0.05 dB, with
+  a coherence of 0.998 over the sea and 0.999 over land: [docs/real-data.md](docs/real-data.md).
+  So does a second one, of Tokyo at 40 MHz, with 0.999 over the city: [docs/tokyo.md](docs/tokyo.md).
+- Fills the gaps that transmitted pulses cut into the echoes, and makes the varying pulse intervals
+  regular, with the estimator of the official processor (`src/regrid.rs`): [docs/gaps.md](docs/gaps.md).
 - Predicts which surveyed corner reflectors an L0B product has, focuses a patch around each, and measures
   its position, response and cross-section. On 13 at Rosamond, California, at 40 MHz the images are 0.18 m
   off along the track and 1.67 m in slant range, of which the ionosphere explains about 2 m
