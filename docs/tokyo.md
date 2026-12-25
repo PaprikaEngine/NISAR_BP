@@ -7,13 +7,20 @@ a receive window that moves, a city, and strong interference.
 `NISAR_L0_PR_RRSD_037_139_A_156S_20261208T195623_20261208T195739_P05036_F_J_001.h5`,
 24.2 GB, ascending, left-looking, 8 December 2026.
 
-**This is a weaker check than that of Tanegashima.** No RSLC product of this pass was at hand,
-so there is no comparison of complex pixels. Position is checked against the public browse
-image of the official product and against OpenStreetMap; phase only by consistency.
+The first study had no RSLC of this pass: it checked position against the public browse image
+and OpenStreetMap, and phase only by consistency. The product has since become available,
+`NISAR_L1_PR_RSLC_037_139_A_019_4005_DHDH_A_20261208T195626_20261208T195651_P05036_N_P_J_001.h5`,
+and "Against the official RSLC" below is the comparison. **What the first study found holds.**
+Sections without a remark are as they were.
 
 ## Result
 
-It focuses, with ancillary files only (`MOE`, `NRP`, `EXT_CAL_05`, `ANTPAT`, `INT_CAL_04`).
+It focuses, with ancillary files only (`MOE`, `NRP`, `EXT_CAL_05`, `ANTPAT`, `INT_CAL_04`), and
+**the complex image agrees with the official RSLC**: over the city to 0.002 m, 0.004 rad and
+0.23 dB, with a coherence of 0.98. Position and phase are as good as at 20 MHz; the coherence is
+lower by 0.01 and the power higher by 0.1 dB, most of which follows from how each processor
+treats gaps.
+
 One error of ours was found: at 40 MHz images were displaced by one sample, 3.12 m in slant
 range. It is fixed. `--rfi on` harms this scene at Tokyo and is indispensable elsewhere in the
 same file; see "Interference".
@@ -51,8 +58,119 @@ What the reader assumes, in the light of this file:
 `EXT_CAL_05` has overrides for some bandwidths but **none for 40 MHz**, so its default applies: a delay
 of -57.125 m (20 MHz: -53.240 m, 5 MHz: -19.65 m). isce3 chooses in the same way. The file is
 valid from August 2025 on, without end. `INT_CAL_04` and the `ANTPAT` used are also those that
-the L0B names in its own run configuration. What the official RSLC of this pass used is not
-known: its run configuration needs a login.
+the L0B names in its own run configuration. The RSLC of this pass used the same files and the same
+delay; see below.
+
+## Against the official RSLC
+
+Nothing is taken from the RSLC but the places of its pixels, and nothing was fitted to it. All
+corrections are on, `--rfi on` included, as in the product. Scripts:
+`/data/out/tokyo_rslc/analysis/`.
+
+### How the RSLC was made
+
+From its `metadata/processingInformation`, run configuration included:
+
+| | RSLC | Ours |
+|---|---|---|
+| L0B, orbit, attitude | this file, `MOE_20261209T132336`, `NRP_20261210T024342` | the same |
+| Calibration, patterns | `EXT_CAL_05`, `INT_CAL_04`, `ANTPAT_20231129` | the same |
+| Range delay A, B | **-57.125 m**, -19.65 m | the same |
+| Phase of HV, scale factors | -2.9147 rad, those of `EXT_CAL_05` | the same |
+| Doppler centroid | geometric, azimuth angle 0.9° | the same |
+| Windows, resolution along track | Kaiser 1.6 in range, none along track; 6 m | the same |
+| Processed bandwidth along track, range | 1263.7 Hz; 40 and 5 MHz | the same |
+| Troposphere | `tsx`, for each pixel | the same, **now for each pixel too** |
+| Interference | tone-rank, 512 x 1024, 0.0005; calibration tone removed | the same |
+| Terrain | "Modified Copernicus for NISAR" 1.3, biquintic | Copernicus GLO-30 + EGM2008 |
+| Pulses | regridded to a uniform interval (`BLU`), which fills gaps | **as they are**, weighted |
+| Range interpolation | Knab, 9 samples | 6 taps on a finer grid |
+| Program | isce3 0.25.21, r05.03.5 | |
+
+The delay at 40 MHz, open until now, is thus what the product uses. The configuration of the
+Tanegashima product differs only in inputs, frame and dates. No setting of ours had to change.
+
+### Result
+
+Pixels recorded completely. ± is the standard deviation over chips. "Amplitude" is that of the part
+coherent with the RSLC. The strips are 24 lines over the whole swath; no strip was
+used for any choice. "Parts" are 8 equal parts in range.
+
+| | Along | Range | Coherence | Phase | Power | Amplitude |
+|---|---|---|---|---|---|---|
+| City, A/HH, 1536 x 3072 | -0.002 ± 0.009 m | +0.001 ± 0.006 m | 0.980 | -0.004 rad | +0.23 dB | +0.06 dB |
+| City, A/HV | -0.002 ± 0.007 m | +0.001 ± 0.005 m | 0.983 | -0.003 rad | +0.20 dB | +0.05 dB |
+| City, B/HH, 1536 x 384 | +0.000 ± 0.008 m | +0.008 ± 0.032 m | 0.980 | -0.004 rad | +0.20 dB | +0.03 dB |
+| City, B/HV | +0.001 ± 0.006 m | +0.015 ± 0.022 m | 0.984 | -0.004 rad | +0.17 dB | +0.03 dB |
+| Window moves, A/HH, 1536 x 1536 | +0.003 ± 0.011 m | +0.003 ± 0.006 m | 0.940 | -0.003 rad | -0.10 dB | -0.64 dB |
+| Window moves, A/HV | +0.005 ± 0.010 m | +0.003 ± 0.007 m | 0.918 | -0.003 rad | -0.43 dB | -1.17 dB |
+| Strip, line 8000, A/HH | +0.001 m | +0.003 m | 0.971 | -0.004 rad | +0.16 dB | -0.10 dB |
+| Strip, line 20000, A/HH | -0.001 m | +0.003 m | 0.970 | -0.002 rad | +0.21 dB | -0.06 dB |
+| Strip, line 20000, A/HV | +0.001 m | +0.004 m | 0.977 | -0.002 rad | +0.19 dB | -0.02 dB |
+| Strip, line 20000, B/HH | +0.008 m | +0.067 m | 0.972 | -0.002 rad | +0.19 dB | -0.07 dB |
+| Strip, line 20000, B/HV | +0.001 m | +0.043 m | 0.978 | -0.003 rad | +0.17 dB | -0.02 dB |
+| Strip, line 36000, A/HH | +0.001 m | +0.004 m | 0.975 | -0.003 rad | +0.22 dB | -0.01 dB |
+| *Tanegashima, harbour, A/HH* | *+0.012 m* | *+0.002 m* | *0.990* | *-0.004 rad* | *+0.09 dB* | |
+| *Tanegashima, strip, line 3000, A/HH* | *+0.002 m* | *-0.000 m* | *0.983* | *-0.004 rad* | *+0.11 dB* | *-0.03 dB* |
+
+| Across the swath | Phase, peak to peak | Phase, slope | Power, peak to peak | Coherence of the parts |
+|---|---|---|---|---|
+| Line 8000, A/HH | 0.002 rad | +0.001 rad | 0.18 dB | 0.96 to 0.98 |
+| Line 20000, A/HH | 0.008 rad | -0.004 rad | 0.43 dB | 0.80 to 0.98 |
+| Line 20000, A/HV | 0.003 rad | -0.001 rad | 0.46 dB | 0.88 to 0.98 |
+| Line 20000, B/HH | 0.009 rad | -0.004 rad | 0.55 dB | 0.77 to 0.98 |
+| Line 20000, B/HV | 0.005 rad | -0.001 rad | 0.46 dB | 0.87 to 0.98 |
+| Line 36000, A/HH | 0.004 rad | +0.002 rad | 0.09 dB | 0.97 to 0.98 |
+| *Tanegashima, line 3000, A/HH* | *0.002 rad* | *+0.001 rad* | *0.07 dB* | *0.98, first part 0.89* |
+
+Point-like targets in the city have the same responses. A/HV, this image / RSLC:
+
+| Line, sample | Along, -3 dB | Range, -3 dB | Along PSLR | Range PSLR | Phase | Power |
+|---|---|---|---|---|---|---|
+| 34064, 7653 | 5.24 / 5.26 m | 3.74 / 3.75 m | -16.2 / -16.3 dB | -15.8 / -15.7 dB | -0.002 rad | +0.16 dB |
+| 33174, 7913 | 5.23 / 5.25 m | 3.75 / 3.75 m | -17.6 / -17.8 dB | -16.7 / -16.8 dB | -0.003 rad | +0.15 dB |
+| 33683, 7454 | 5.43 / 5.44 m | 3.57 / 3.58 m | -20.3 / -20.6 dB | -10.3 / -10.3 dB | +0.009 rad | +0.14 dB |
+| 33096, 8248 | 5.25 / 5.27 m | 3.60 / 3.61 m | -17.7 / -17.9 dB | -13.6 / -13.3 dB | -0.003 rad | +0.12 dB |
+| 34048, 8602 | 5.15 / 5.16 m | 3.54 / 3.55 m | -16.3 / -16.2 dB | -11.7 / -11.7 dB | -0.011 rad | +0.15 dB |
+
+### Why the coherence is 0.98 and not 1
+
+**Because of the gaps that transmitted pulses cut into the echoes.** Pulses are longer here than at
+Tanegashima (32.7 against 20.6 µs), so more is cut: 7.2 instead of 5.0 % of all samples. isce3 fills
+the gaps by interpolation between pulses; we leave them and restore the amplitude. A gap
+sends a little of the energy of each scatterer along track, up to some 18 km.
+
+`blu.py` and `kern.py` compute this from pulse times and gaps, isce3's formulas and an ideal antenna,
+without any image:
+
+| Predicted | Tokyo A | Tokyo B | Tanegashima A | B |
+|---|---|---|---|---|
+| Coherence of ours with isce3's, clutter | 0.986 | 0.987 | 0.990 | 0.990 |
+| ... receiver noise | 0.959 | 0.961 | 0.971 | 0.970 |
+| Amplitude of a point target, isce3 | -0.16 dB | -0.16 dB | -0.11 dB | -0.11 dB |
+| ... ours | -0.06 dB | -0.07 dB | -0.04 dB | -0.05 dB |
+
+| Energy sent beyond 30 lines, relative to the scatterer, Tokyo A | |
+|---|---|
+| Ours | -13.3 dB |
+| isce3 | -17.9 dB |
+| Difference of the two | -14.7 dB |
+
+Applied to a map of the power in the RSLC, the last row predicts how far the images
+differ, in 154 parts of the strips and the window patch (A/HH): the correlation with
+what is measured is 0.99 (in dB), and the prediction is 1.7 dB too low, with a scatter of 1.0 dB. HV: 0.99,
+2.6 dB too low.
+
+- So **dark water near bright land has a low coherence** (0.80 at line 20000, samples 39000 to 41000 and beyond
+  46000). There the RSLC, too, holds energy from the land: some 10 to 20 % of its power by
+  the prediction.
+- The patch where the window moves is such a place, dark with land behind it. That explains most of its
+  lower coherence; the prediction is 3.2 dB too low there, more than elsewhere. Phase and position
+  are as good as in other places, so the treatment of the move is right.
+- The 5 % of the power that is too much is in part this energy. Of the +0.12 to +0.2 dB on point
+  targets, 0.10 dB is predicted.
+- **This is a weakness of ours, not of the RSLC.** Regridding would bring the far sidelobes down
+  by 4.6 dB. It has not been written.
 
 ## The error: length of the replica
 
@@ -112,6 +230,23 @@ Tanegashima it is -18.2 ± 0.3 m, and at Tokyo B/HH is within 0.3 m of the offic
 It comes with the delays in `EXT_CAL`. Which band is right is not known, and **the bands must not
 be combined without aligning them**.
 
+**The RSLC of this pass has the same offset**, measured between its own images:
+
+| | HH | HV |
+|---|---|---|
+| Tokyo, city | -7.18 ± 0.12 m | -7.38 ± 0.12 m |
+| Tokyo, north | -7.44 ± 0.10 m | -7.31 ± 0.27 m |
+| Yokohama | -7.18 ± 0.08 m | -7.22 ± 0.18 m |
+| Far range | -8.85 ± 0.21 m | -8.84 ± 0.27 m |
+| Tanegashima, for comparison | -18.19 ± 0.29 m | |
+
+So it is not an error of ours. The arithmetic is: without the delays of `EXT_CAL`, A minus B is +30.3 m
+at 40+5 MHz and +15.4 m at 20+5 MHz. The instrument thus changes the offset between its bands by
+14.9 m (99 ns) from mode to mode, but `EXT_CAL_05` changes the delay of A by only 3.9 m and has one
+value for 5 MHz, whatever A is. One value for B cannot fit both modes. The ionosphere is no
+explanation: some 0.3 m for 10 TECU. No document was found that gives the 99 ns or its cause,
+nor the -1.6 m from near to far range.
+
 ## Consistency
 
 | | Along | Range |
@@ -127,7 +262,22 @@ be combined without aligning them**.
   file was not verified, so nothing is corrected.
 - Phase between the halves, on 60 points each: +0.19 rad at Tokyo, +0.10 rad at Toyama.
 - HH and HV differ by 0.06 lines. The patterns explain only a tenth of that. Tanegashima has too few
-  usable patches to tell (-0.08 ± 0.24 m). **Open.**
+  usable patches to tell (-0.08 ± 0.24 m).
+
+**The RSLC has both offsets, of the same size** (`pol.py`: correlation of magnitudes in chips of 128 x 128
+pixels, halves of the azimuth spectrum for the halves of the beam; ± standard error):
+
+| Along track, A | Ours, city | RSLC, city | RSLC, north | Yokohama | Far range |
+|---|---|---|---|---|---|
+| HH minus HV | -0.178 ± 0.018 m | -0.183 ± 0.019 m | -0.205 ± 0.015 m | -0.149 ± 0.021 m | -0.161 ± 0.026 m |
+| First minus second half, HH | +0.248 ± 0.032 m | +0.269 ± 0.033 m | +0.199 ± 0.023 m | +0.235 ± 0.025 m | -0.223 ± 0.046 m |
+| ... HV | +0.252 ± 0.036 m | +0.236 ± 0.033 m | +0.190 ± 0.023 m | +0.238 ± 0.027 m | -0.251 ± 0.053 m |
+
+"Far range" is lines 20000 to 21536. Of seven patches in A, one has no offset between HH and HV (lines 33000 to
+34536 at mid swath, +0.01 ± 0.06 m, only 96 chips). In B, HH minus HV is -0.30 ± 0.06 m in ours and -0.33 ± 0.06 m in the RSLC. So these are in the
+echoes, and neither processor removes them: isce3 corrects the pattern in elevation only, as we do. No error
+of ours is behind them. That the azimuth pattern causes the offset between the halves
+remains plausible and unproven; the cause of that between HH and HV is unknown.
 
 ### Where the receive window moves
 
@@ -152,20 +302,35 @@ A/HH, city, all corrections, differences above -20 dB of the peak:
 | ... 64 x 512 | 6.7e-4 rad, 4.5e-4 | 1.1e-4 |
 | `2x6` against `4x8`, CPU, 512 x 512 | 2.8e-3 rad, 2.5e-3 | 5.8e-4 |
 | ... without antenna pattern and calibration, 64 x 512 | 1.5e-5 rad, 1.3e-5 | 4.1e-6 |
-| `--block 300` against 512 | **7.2e-3 rad, 6.6e-3** | 2.1e-3 |
+| `--block 300` against 512, before | **7.2e-3 rad, 6.6e-3** | 2.1e-3 |
 | ... without pattern and removal of interference | 7.0e-3 rad, 7.7e-3 | 2.2e-3 |
 | ... and with `--troposphere off` | 7.7e-4 rad, 1.3e-3 | 7.7e-4 |
 | ... and one Doppler and `--balance none` | 6.3e-4 rad, 3.6e-4 | 1.1e-4 |
 
 - GPU and CPU are within the limits of 5e-3 rad and 1e-3.
 - `2x6` is accurate at 40 MHz. The pattern costs more than at 20 MHz (2.3e-4 rms).
-- **Images do depend on the division into blocks**, by more than the limit for GPU against CPU. The
-  atmosphere shifts the place where an echo is looked up by one value per block, that of its middle.
-  The phase is exact for each pixel. Within a block of 512 on level ground the delay varies by ± 3 mm.
-  It also falls by 24 mm for 50 m of height, so with relief of 500 m in a block some echoes would
-  be displaced by over 0.2 m. This is not new and not specific to 40 MHz. It was left as it is.
-  The mean phase across blocks differs by 1e-3 rad, and no seams are visible
-  in `tokyo_quicklook.png`.
+- **Images did depend on the division into blocks**, by more than the limit for GPU against CPU: echoes
+  were looked up with one atmospheric delay per block, that of its middle. The delay falls by 24 mm for
+  50 m of height, so this mattered most in mountains. The direction of the beam and the
+  compensation of the pulse density were also those of the block.
+
+**Fixed.** Delay, beam and density are now those of each pixel, in both backends
+(`backproject_corrected`; the error in `f32` is derived in `src/bp_vulkan.rs`). A/HH, `--block 300`
+against 512, above -20 dB of the peak:
+
+| | Before | Now |
+|---|---|---|
+| City, 600 x 600, at most | 6.5e-3 rad, 6.7e-3 | 8.4e-4 rad, 5.3e-4 |
+| ... rms | 3.1e-3 | 1.2e-4 |
+| Slope of Mount Fuji, 600 x 600, at most | 0.65 rad, 0.57 | 5.4e-4 rad, 2.7e-4 |
+| Slope of Mount Fuji against the RSLC: range | -0.24 ± 0.14 m | -0.000 ± 0.002 m |
+| ... coherence | 0.973 | 0.977 |
+
+The numbers for Fuji leave out 12 of 360000 pixels, in layover, where two places have the same range
+and the search for the ground, which goes along a line from pixel to pixel, finds the other one
+when it starts at the edge of a block. These still depend on the blocks.
+
+GPU against CPU is as before: 2.9e-4 rad and 3.4e-4 at most in the city.
 
 ## Interference
 
@@ -195,11 +360,52 @@ does and a transmitter does not. On that patch (`rfi_yard_off_on.png`):
 It also has a halo. In a larger patch the brightest 1 % of the pixels lose 0.9 dB. The 24 targets of the
 table above lose 0.4 dB (median; 1.6 dB at worst); their widths change by 0.5 % (median).
 
-The official product seems to have the same flaw: its browse image correlates better with ours with the removal
-(0.997) than without (0.989). The method was therefore not changed or tuned. Use **`--rfi off
---caltone on` over Tokyo**, `--rfi on` elsewhere in this file, and look at both. Telling echoes from
-interference is open. (The pictures were made without `--caltone on`; at the yard it changed nothing
-measurable.)
+**The official RSLC has the same flaw**, to the same degree (`yard_rslc_on_off.png`; 512 x 768 pixels, regions
+chosen on the image without removal):
+
+| | RSLC | Ours, on | Ours, off |
+|---|---|---|---|
+| The yard (brightest 2 %), power | 27.1 dB | 27.2 dB | 28.5 dB |
+| ... coherence with the RSLC | | 0.9995 | 0.981 |
+| Water (darkest 10 %), power | -6.0 dB | -5.6 dB | -8.4 dB |
+| Whole patch, coherence with the RSLC | | 0.995 | 0.964 |
+
+**Our detection is that of the product.** Its `metadata/RFI` gives, for blocks of pulses and range,
+mean power, ratio of interference and share of pulses hit. In all blocks but the last of the pulses and
+the outermost in range, ours agree to 1.1e-5, 1.5e-5 and one pulse of 512. The last block of pulses
+differs because isce3 ends it where the RSLC ends; the outermost in range because of the defect
+of isce3 described in [real-data.md](real-data.md#interference).
+
+isce3 has no safeguard that we lack: `rfi_tone_rank.py` at the commit studied has thresholds, a
+limit for the length of gaps and a mode that only detects, and nothing that tells a bright
+echo from interference. **So the default stays `--rfi off`, and the method stays as it is.** Use
+`--rfi on` to reproduce the product, and where there is interference; `--rfi off --caltone on` gives the
+better image of the yard. (The pictures of the first study were made without `--caltone on`; at the yard
+it changed nothing measurable.)
+
+## The blobs on the river
+
+Rows of blobs with fringes over water, best seen on the Sumida river in `tokyo_quicklook.png`. **They are far
+sidelobes along track of one very bright target, caused by the gaps.** The RSLC has them too, weaker and
+narrower.
+
+- The target is at line 34108, sample 7439 of the RSLC, 54 dB, 2.5 to 4.2 km from the blobs. The intervals
+  between pulses repeat after 173 pulses, 90.6 ms, and so do the gaps at one range. That is a row of copies along
+  track, 160 m or 36 lines apart, as observed.
+- `blobs.py` predicts them from pulse times and gaps of the L0B alone, both for our sum and for isce3's
+  regridding. Places, slant, spacing and width agree, and so does what regridding leaves: only the
+  far-range end of each blob (`blobs_predicted_observed.png`):
+
+| On the river | Ours: predicted, observed | RSLC: predicted, observed |
+|---|---|---|
+| Strongest, below the target | 49.9, 48.6 dB | 50.4, 47.2 dB |
+| Mean, below the target | 62.9, 62.2 dB | 69.3, 65.5 dB |
+| Profile along track, correlation | 0.62 | 0.80 |
+
+- With the next brightest target as the source (line 33683), the prediction is 5 to 11 dB too weak and the blobs
+  too narrow. Azimuth ambiguities would be 28 km away from their source. They are there with and without removal of interference, so they are no residue of that.
+
+The halo along track of the yard probably has the same cause in part; removal of interference adds to it.
 
 ## Speed and memory
 
@@ -242,16 +448,30 @@ In `/data/out/tokyo/`, not in the repository, with the complex images and their 
 
 The scripts of the measurements are in `analysis/` there.
 
-## Not verified
+In `/data/out/tokyo_rslc/`: `city_rslc_ours.png`, `blobs_predicted_observed.png` and
+`yard_rslc_on_off.png`, with the images compared and the scripts.
 
-- **The phase**, against anything but ourselves. There is no RSLC of this pass here.
-- Absolute position to better than some metres, and radiometry. No corner reflectors are in the scene.
-- That -57.125 m is right at 40 MHz. The official browse image agrees, which shows only that the
-  official product used the same value.
-- The 7.3 m between A and B, and the 0.24 m between HH and HV.
-- The cause of the difference between the halves of the beam.
-- Rows of blobs with fringes, at nearly constant range over water and land, best seen on the river
-  in `tokyo_quicklook.png`. They are there with and without removal of interference. Cause unknown.
-- Mountains: the effect of one atmospheric delay per block was estimated, not measured.
+## Open
+
+Unexplained:
+
+- The 99 ns by which the offset between A and B changes from mode to mode, and which band is right.
+- The offset between HH and HV along track. It is in the RSLC as well.
+- The cause of the difference between the halves of the beam, as above.
+- 0.05 to 0.1 dB of the power of point targets, of 0.12 to 0.2 dB.
+- 1.7 dB (HH) and 2.6 dB (HV) of the difference from the RSLC, beyond what the gaps predict; more where the
+  window moves. Receiver noise and interference are not in the prediction.
+
+Known and not done:
+
+- **Filling gaps** as isce3 does, which would lower the far sidelobes by 4.6 dB.
+- Telling bright echoes from interference. isce3 does not, either.
+
+Not verified:
+
+- Absolute position to better than some metres, and radiometry. No corner reflectors are in the scene,
+  and agreement with the RSLC shows only that both use the same calibration.
+- That -57.125 m is *right* at 40 MHz. It is what the product uses.
+- That the difference of terrain models does not matter in mountains: one patch, at Mount Fuji, was compared.
 - Only small parts of the file were focused, not all 76 s.
 - A real GPU.

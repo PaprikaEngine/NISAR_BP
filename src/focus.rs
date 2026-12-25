@@ -11,9 +11,11 @@
 //! electronic delay the L0B product does not know. [`Settings::range_delay`] is the
 //! correction for the latter; it moves the range axis. The atmosphere
 //! ([`dry_troposphere`]) belongs to the range of each pixel. It therefore moves the
-//! place where the echo is looked up, for which one value per block is taken (within a
-//! block it varies by millimetres, and by 5 cm for 100 m of height), *and* contributes
-//! `4π / λ` per metre to the phase, applied exactly for each pixel.
+//! place where the echo is looked up *and* contributes `4π / λ` per metre to the phase.
+//! Like isce3, this takes one value for all pulses of a pixel, for the direction to the
+//! antenna at the middle of the pixel's own aperture
+//! ([`crate::bp_cpu::backproject_corrected`]). The beam, too, is that of each pixel. So
+//! images do not depend on their division into blocks.
 //!
 //! # Weights of the pulses
 //!
@@ -53,7 +55,7 @@ use rayon::prelude::*;
 use crate::{
     ancillary::ChannelCalibration,
     antenna::AntennaPattern,
-    aperture::{BackprojectionConfig, Beam, Normalisation},
+    aperture::{BackprojectionConfig, Beam, Correction, Normalisation},
     bp_cpu,
     bp_vulkan::VulkanBackprojector,
     data::{RangeAxis, RangeCompressedData},
@@ -345,8 +347,9 @@ struct Echoes {
     data: RangeCompressedData,
     trajectory: Trajectory,
     config: BackprojectionConfig,
-    /// For each pixel, factor for the phase of the atmosphere and the calibration.
-    /// Empty if there is neither.
+    /// For each pixel, delay of the atmosphere and direction of the beam.
+    corrections: Vec<Correction>,
+    /// For each pixel, factor for the calibration and the density of its pulses.
     factors: Vec<Complex64>,
 }
 
@@ -486,11 +489,22 @@ impl<'a> Focuser<'a> {
 
     /// Sine of the angle at which the beam sees `x`, and when it does.
     pub fn beam_centre(&self, x: Vec3) -> Result<(f64, f64)> {
-        let mut time = time_at_sine(self.orbit, x, 0.0, self.recorded.0)?;
+        let time = time_at_sine(self.orbit, x, 0.0, self.recorded.0)?;
+        self.find_beam_centre(self.orbit, x, time, 5)
+    }
+
+    /// [`Self::beam_centre`], from a first `time`. The wanted sine changes so slowly along
+    /// the orbit that every step makes the error some 1000 times smaller.
+    fn find_beam_centre(
+        &self,
+        orbit: &impl Ephemeris,
+        x: Vec3,
+        mut time: f64,
+        steps: usize,
+    ) -> Result<(f64, f64)> {
         let mut sine = 0.0;
-        // The wanted sine changes so slowly along the orbit that this converges fast.
-        for _ in 0..5 {
-            let state = self.orbit.state(time)?;
+        for _ in 0..steps {
+            let state = orbit.state(time)?;
             let line_of_sight = x - state.position;
             let range = line_of_sight.norm();
             let speed = state.velocity.norm();
@@ -509,7 +523,7 @@ impl<'a> Focuser<'a> {
                     u.dot(state.velocity) / speed + boresight.sin() - u.dot(axis)
                 }
             } + self.look_offset();
-            time = time_at_sine(self.orbit, x, sine, time)?;
+            time = time_at_sine(orbit, x, sine, time)?;
         }
         Ok((sine, time))
     }
@@ -523,8 +537,8 @@ impl<'a> Focuser<'a> {
         Ok((first, last))
     }
 
-    /// Focuses `pixels`, which should be close to each other: the middle of the beam
-    /// is that at the middle one, and all pulses needed are held in memory.
+    /// Focuses `pixels`, which should be close to each other, as all pulses needed are held
+    /// in memory.
     pub fn focus(&self, backend: &Backend, pixels: &[Vec3]) -> Result<Block> {
         let prepared = self.prepare(&mut EchoCache::default(), pixels.to_vec())?;
         self.project(backend, prepared)
@@ -535,10 +549,10 @@ impl<'a> Focuser<'a> {
         let Some(&middle) = pixels.get(pixels.len() / 2) else {
             return Ok((0..0, 0..0));
         };
-        let beam = self.beam_centre(middle)?;
-        let apertures = self.apertures(pixels, beam)?;
-        let atmosphere = self.atmosphere(self.orbit.state(beam.1)?.position, middle);
-        let samples = self.samples(pixels, &apertures, atmosphere)?;
+        let beams = self.beams(pixels, self.beam_centre(middle)?)?;
+        let apertures = self.apertures(pixels, &beams)?;
+        let delays = self.delays(pixels, &self.antennas(&apertures)?);
+        let samples = self.samples(pixels, &apertures, &delays)?;
         Ok((samples, self.pulses(&apertures)))
     }
 
@@ -620,18 +634,33 @@ impl<'a> Focuser<'a> {
         Ok(strips.collect())
     }
 
-    fn apertures(&self, pixels: &[Vec3], beam: (f64, f64)) -> Result<Vec<(f64, f64)>> {
-        let apertures = pixels.par_iter().map(|&x| self.aperture(x, beam));
-        apertures.collect()
+    /// [`Self::beam_centre`] of each pixel, given that of one near them.
+    fn beams(&self, pixels: &[Vec3], (_, time): (f64, f64)) -> Result<Vec<(f64, f64)>> {
+        // `time` is off by less than a second.
+        let beam = |&x: &Vec3| self.find_beam_centre(&self.dense, x, time, 3);
+        pixels.par_iter().map(beam).collect()
     }
 
-    /// Delay of the atmosphere from `antenna` to `x`, m.
-    fn atmosphere(&self, antenna: Vec3, x: Vec3) -> f64 {
-        if self.settings.troposphere {
-            dry_troposphere(antenna, x)
-        } else {
-            0.0
+    fn apertures(&self, pixels: &[Vec3], beams: &[(f64, f64)]) -> Result<Vec<(f64, f64)>> {
+        let pairs = pixels.par_iter().zip(beams);
+        pairs.map(|(&x, &beam)| self.aperture(x, beam)).collect()
+    }
+
+    /// The platform at the middle of each aperture.
+    fn antennas(&self, apertures: &[(f64, f64)]) -> Result<Vec<StateVector>> {
+        let middle = |&(first, last): &(f64, f64)| Ok(self.dense.state(0.5 * (first + last))?);
+        apertures.par_iter().map(middle).collect()
+    }
+
+    /// Delay of the atmosphere for each pixel, seen from `antennas`, m; empty without.
+    fn delays(&self, pixels: &[Vec3], antennas: &[StateVector]) -> Vec<f64> {
+        if !self.settings.troposphere {
+            return Vec::new();
         }
+        let pairs = pixels.par_iter().zip(antennas);
+        pairs
+            .map(|(&x, a)| dry_troposphere(a.position, x))
+            .collect()
     }
 
     /// Pulses during any of the apertures, with a few more on either side.
@@ -648,7 +677,7 @@ impl<'a> Focuser<'a> {
         &self,
         pixels: &[Vec3],
         apertures: &[(f64, f64)],
-        atmosphere: f64,
+        delays: &[f64],
     ) -> Result<Range<usize>> {
         // Ranges, checked at some times for every pixel.
         let (first, last) = hull(apertures);
@@ -660,14 +689,18 @@ impl<'a> Focuser<'a> {
             .collect::<Result<Vec<Vec3>>>()?;
         let (near, far) = pixels
             .par_iter()
-            .flat_map_iter(|&x| positions.iter().map(move |p| p.distance(x)))
+            .enumerate()
+            .flat_map_iter(|(i, &x)| {
+                let delay = delays.get(i).copied().unwrap_or(0.0);
+                positions.iter().map(move |p| p.distance(x) + delay)
+            })
             .fold(|| (f64::MAX, f64::MIN), |(a, b), r| (a.min(r), b.max(r)))
             .reduce(|| (f64::MAX, f64::MIN), |a, b| (a.0.min(b.0), a.1.max(b.1)));
         // The bistatic range is up to 1 m longer; a sample is several metres. The kernel
         // reaches half its length, and if the samples are made finer first, the ends are
         // less exact (`rangecomp`).
         let margin = (Interpolation::REFERENCE.taps() + 8) as f64;
-        let index = |range: f64| (range + atmosphere - self.range_of_lag(0)) / self.spacing();
+        let index = |range: f64| (range - self.range_of_lag(0)) / self.spacing();
         let total = self.channel.n_samples();
         let clip = |v: f64| v.clamp(0.0, total as f64) as usize;
         Ok(clip(index(near) - margin)..clip(index(far) + margin + self.replica_len()? as f64))
@@ -692,15 +725,15 @@ impl<'a> Focuser<'a> {
             return Err(FocusError::Geometry("no pixels".into()));
         };
         let (sine, centre_time) = self.beam_centre(middle)?;
-        let apertures =
-            profile.time("apertures", || self.apertures(&pixels, (sine, centre_time)))?;
+        let beams = profile.time("apertures", || self.beams(&pixels, (sine, centre_time)))?;
+        let apertures = profile.time("apertures", || self.apertures(&pixels, &beams))?;
         let state = self.orbit.state(centre_time)?;
-        let atmosphere = self.atmosphere(state.position, middle);
+        let antennas = profile.time("apertures", || self.antennas(&apertures))?;
+        let delays = profile.time("atmosphere", || self.delays(&pixels, &antennas));
         let coverage = profile.time("coverage", || {
-            pixels
-                .par_iter()
-                .zip(&apertures)
-                .map(|(&x, &aperture)| self.coverage(x, aperture, atmosphere))
+            let delay = |i: usize| delays.get(i).copied().unwrap_or(0.0);
+            (pixels.par_iter().zip(&apertures).enumerate())
+                .map(|(i, (&x, &aperture))| self.coverage(x, aperture, delay(i)))
                 .collect::<Result<Vec<f32>>>()
         })?;
         let pulses = self.pulses(&apertures);
@@ -727,20 +760,23 @@ impl<'a> Focuser<'a> {
         let (pixels, block) = (&prepared.pixels, &mut prepared.block);
         let samples = block
             .profile
-            .time("coverage", || self.samples(pixels, &apertures, atmosphere))?;
+            .time("coverage", || self.samples(pixels, &apertures, &delays))?;
         block.samples = samples.clone();
         if samples.len() < self.replica_len()? {
             return Ok(prepared);
         }
         self.load(cache, &pulses, &samples, &mut block.profile)?;
 
-        let (data, times) = block.profile.time("gather pulses", || {
-            self.gather(cache, &pulses, &samples, atmosphere)
-        })?;
+        let (data, times) = block
+            .profile
+            .time("gather pulses", || self.gather(cache, &pulses, &samples))?;
         block.used_pulses = times.len();
         if times.len() < 4 {
             return Ok(prepared);
         }
+        let factors = block.profile.time("factors of the pixels", || {
+            self.factors(pixels, &apertures, &antennas, &times)
+        })?;
         let trajectory = block.profile.time("trajectory", || {
             Trajectory::from_path(times, |t| {
                 // Checked in `new`.
@@ -749,9 +785,11 @@ impl<'a> Focuser<'a> {
                     .map_or(Vec3::new(f64::NAN, f64::NAN, f64::NAN), |s| s.position)
             })
         });
-        let factors = block
-            .profile
-            .time("factors of the pixels", || self.factors(pixels, &state))?;
+        let corrections = beams.iter().enumerate().map(|(i, beam)| Correction {
+            delay: delays.get(i).copied().unwrap_or(0.0),
+            squint: beam.0 - sine,
+        });
+        let corrections = corrections.collect();
         prepared.echoes = Some(Echoes {
             data,
             trajectory,
@@ -764,6 +802,7 @@ impl<'a> Focuser<'a> {
                 }),
                 normalisation: Normalisation::Weights,
             },
+            corrections,
             factors,
         });
         Ok(prepared)
@@ -781,15 +820,29 @@ impl<'a> Focuser<'a> {
             return Ok(block);
         };
         let (data, trajectory, config) = (&echoes.data, &echoes.trajectory, &echoes.config);
+        let (corrections, kernel) = (&echoes.corrections, &self.kernel);
         let start = std::time::Instant::now();
         block.image = match backend {
             Backend::Cpu => {
                 block.pixel_pulses = (pixels.len() * trajectory.len()) as u64;
-                bp_cpu::backproject_with(data, trajectory, &pixels, &self.kernel, config)
+                bp_cpu::backproject_corrected(
+                    data,
+                    trajectory,
+                    &pixels,
+                    corrections,
+                    kernel,
+                    config,
+                )
             }
             Backend::Vulkan(vulkan) => {
-                let (image, stats) =
-                    vulkan.backproject_with(data, trajectory, &pixels, &self.kernel, config)?;
+                let (image, stats) = vulkan.backproject_corrected(
+                    data,
+                    trajectory,
+                    &pixels,
+                    corrections,
+                    kernel,
+                    config,
+                )?;
                 block.profile.merge(&stats.profile);
                 block.pixel_pulses = stats.pixel_pulses;
                 image
@@ -804,30 +857,39 @@ impl<'a> Focuser<'a> {
         Ok(block)
     }
 
-    /// What the back-projected pixels are to be multiplied by: the phase of the
-    /// atmosphere, and the calibration as far as it is not in the echoes. `state` is
-    /// that of the platform at the middle of the aperture. Empty for all 1.
-    fn factors(&self, pixels: &[Vec3], state: &StateVector) -> Result<Vec<Complex64>> {
-        let gain = match &self.settings.calibration {
-            Some(calibration) => Some(self.radiometric_gain(calibration)?),
-            None if self.settings.troposphere => None,
-            None => return Ok(Vec::new()),
-        };
-        let per_metre = 4.0 * std::f64::consts::PI / self.wavelength();
-        let speed = state.velocity.norm();
-        let factor = |&x: &Vec3| {
-            let phase = Complex64::cis(per_metre * self.atmosphere(state.position, x));
-            let Some(gain) = gain else {
-                return phase;
+    /// What the back-projected pixels are to be multiplied by: the calibration as far as
+    /// it is not in the echoes, and the density of the pulses, sent at `times`, in the
+    /// aperture. `antennas` are those at the middle of the apertures.
+    fn factors(
+        &self,
+        pixels: &[Vec3],
+        apertures: &[(f64, f64)],
+        antennas: &[StateVector],
+        times: &[f64],
+    ) -> Result<Vec<Complex64>> {
+        let calibration = self.settings.calibration.as_ref();
+        let gain = calibration.map(|c| self.radiometric_gain(c)).transpose()?;
+        let balanced = self.settings.balance != Balance::None;
+        let factor = |((&x, aperture), state): ((&Vec3, &(f64, f64)), &StateVector)| {
+            // The weights of pulses are to be 1 on average over the aperture.
+            let density = if balanced {
+                self.interval / mean_interval(times, *aperture).unwrap_or(self.interval)
+            } else {
+                1.0
             };
+            let Some(gain) = gain else {
+                return Complex64::from(density);
+            };
+            let speed = state.velocity.norm();
             // Of the beam over the ground, and time the beam takes to pass.
             let ground_speed = speed * x.norm() / state.position.norm();
             let range = state.position.distance(x);
             let duration = self.beam_width() * range / ground_speed;
             let pixel = ground_speed / NISAR_LINE_FREQUENCY * self.spacing();
-            phase * gain * (duration / pixel.sqrt())
+            gain * (density * duration / pixel.sqrt())
         };
-        Ok(pixels.par_iter().map(factor).collect())
+        let pixels = pixels.par_iter().zip(apertures).zip(antennas);
+        Ok(pixels.map(factor).collect())
     }
 
     /// Calibration factor, without what depends on the pixel. isce3 (`prep_rangecomp` in
@@ -869,7 +931,7 @@ impl<'a> Focuser<'a> {
         }
     }
 
-    fn coverage(&self, x: Vec3, (first, last): (f64, f64), atmosphere: f64) -> Result<f32> {
+    fn coverage(&self, x: Vec3, (first, last): (f64, f64), delay: f64) -> Result<f32> {
         let length = self.channel.chirp_duration() * self.channel.sample_rate();
         let end = self.channel.n_samples() as f64 - length;
         // Independent of the interpolation, for the coverage to be so too.
@@ -884,7 +946,7 @@ impl<'a> Focuser<'a> {
         let mut covered = 0;
         for i in 0..COVERAGE_STEPS {
             let time = from + (to - from) * i as f64 / (COVERAGE_STEPS - 1) as f64;
-            let range = self.dense.state(time)?.position.distance(x) + atmosphere;
+            let range = self.dense.state(time)?.position.distance(x) + delay;
             let index = (range - self.range_of_lag(0)) / self.spacing();
             covered += usize::from(index >= margin && index <= end - margin);
         }
@@ -1042,13 +1104,12 @@ impl<'a> Focuser<'a> {
     }
 
     /// The compressed echoes of the raw samples `samples` of `pulses`, from the cache,
-    /// and when these pulses were sent. The atmosphere is in the range axis.
+    /// and when these pulses were sent.
     fn gather(
         &self,
         cache: &EchoCache,
         pulses: &Range<usize>,
         samples: &Range<usize>,
-        atmosphere: f64,
     ) -> Result<(RangeCompressedData, Vec<f64>)> {
         let kept = {
             let position = |pulse| cache.kept.partition_point(|&n| n < pulse);
@@ -1061,13 +1122,6 @@ impl<'a> Focuser<'a> {
         let factor = self.settings.interpolation.factor();
         let len = factor * (samples.len() - self.replica_len()?) + 1;
         let from = factor * (samples.start - cache.window.start);
-        // The weights are to be 1 on average over these pulses.
-        let scale = match (self.settings.balance, &times[..]) {
-            (Balance::Intervals | Balance::Gaps, [first, .., last]) => {
-                (self.interval * (times.len() - 1) as f64 / (last - first)) as f32
-            }
-            _ => 1.0,
-        };
         let mut gathered = vec![Complex32::ZERO; times.len() * len];
         gathered
             .par_chunks_mut(len)
@@ -1075,12 +1129,10 @@ impl<'a> Focuser<'a> {
             .for_each(|(row, k)| {
                 let segment = &cache.segments[&(cache.kept[k] / SEGMENT)];
                 let pulse = &segment.samples[(k - segment.first) * segment.len..][..segment.len];
-                for (to, v) in row.iter_mut().zip(&pulse[from..from + len]) {
-                    *to = v * scale;
-                }
+                row.copy_from_slice(&pulse[from..from + len]);
             });
         let axis = RangeAxis {
-            start: self.range_of_lag(samples.start) - atmosphere,
+            start: self.range_of_lag(samples.start),
             spacing: self.spacing() / factor as f64,
             len,
         };
@@ -1094,6 +1146,18 @@ impl<'a> Focuser<'a> {
 /// Stage of [`Block::profile`] that is all of the back-projection. Those beginning with
 /// `gpu:` are parts of it.
 pub const BACK_PROJECTION: &str = "back-projection";
+
+/// Mean interval between the `times`, which ascend, within the aperture `first` to
+/// `last`. `None` if there are fewer than two.
+fn mean_interval(times: &[f64], (first, last): (f64, f64)) -> Option<f64> {
+    let begin = times.partition_point(|&t| t < first);
+    let end = times.partition_point(|&t| t <= last);
+    let inside = times.get(begin..end)?;
+    let (&[from, .., to], n) = (inside, inside.len()) else {
+        return None;
+    };
+    Some((to - from) / (n - 1) as f64)
+}
 
 /// First start and last end.
 fn hull(apertures: &[(f64, f64)]) -> (f64, f64) {

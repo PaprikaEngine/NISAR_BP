@@ -102,21 +102,23 @@ fn a_ship_matches_the_official_image() {
     assert!(agreement.coherence() > 0.95);
 }
 
-/// Open sea, with all corrections, and nothing from the RSLC but where its pixels are:
-/// complex values agree without any constant taken off.
-#[test]
-fn calibrated_sea_matches_the_official_image() {
+/// Focuses A/HH at `place` with all corrections, and nothing from the RSLC but where its
+/// pixels are. `orbit` and `attitude` are files, `height` is that above the ellipsoid.
+fn independent(
+    (l0b, rslc): (&str, &str),
+    [orbit, attitude]: [&str; 2],
+    height: f64,
+    place: (usize, usize),
+) -> Option<Agreement> {
     let names = [
-        "NISAR_ANC_J_PR_MOE_20261213T132527_20261211T205942_20261213T025942.xml",
-        "NISAR_ANC_L_PR_NRP_20261214T034334_20261212T195942_20261214T004442.xml",
+        orbit,
+        attitude,
         "NISAR_LSAR_EXT_CAL_20250730T000000_05.yaml",
         "NISAR_ANTPAT_20231129T093104_01.h5",
         "NISAR_LSAR_INT_CAL_20250730T000000_04.h5",
     ];
     let files: Option<Vec<PathBuf>> = names.into_iter().map(ancillary_file).collect();
-    let (Some(l0b), Some(rslc), Some(files)) = (product(L0B), product(RSLC), files) else {
-        return;
-    };
+    let (l0b, rslc, files) = (product(l0b)?, product(rslc)?, files?);
     let file = L0bFile::open(&l0b).unwrap();
     let channel = file.channel(HH).unwrap();
     let epoch = channel.epoch();
@@ -126,9 +128,7 @@ fn calibrated_sea_matches_the_official_image() {
         ExternalCalibration::parse(t)?.channel(channel.bandwidth(), "HH")
     });
     let calibration = calibration.unwrap();
-    // The geoid (EGM2008) there. The delay in the troposphere depends on the height: one
-    // metre is 0.025 rad.
-    let ground = ConstantHeight(26.5);
+    let ground = ConstantHeight(height);
     let geometry = Geometry {
         orbit: &orbit,
         attitude: &attitude,
@@ -156,9 +156,45 @@ fn calibrated_sea_matches_the_official_image() {
         ..Settings::nisar(Centroid::Table(doppler))
     };
     let rslc = RslcFile::open(&rslc).unwrap();
-    let agreement = agreement(&channel, &orbit, settings, &rslc, (7600, 20000), ground);
+    let agreement = agreement(&channel, &orbit, settings, &rslc, place, ground);
     println!("{agreement}");
+    Some(agreement)
+}
+
+/// Open sea: complex values agree without any constant taken off.
+#[test]
+fn calibrated_sea_matches_the_official_image() {
+    let ancillary = [
+        "NISAR_ANC_J_PR_MOE_20261213T132527_20261211T205942_20261213T025942.xml",
+        "NISAR_ANC_L_PR_NRP_20261214T034334_20261212T195942_20261214T004442.xml",
+    ];
+    // The geoid (EGM2008) there. The delay in the troposphere depends on the height: one
+    // metre is 0.025 rad.
+    let Some(agreement) = independent((L0B, RSLC), ancillary, 26.5, (7600, 20000)) else {
+        return;
+    };
     assert!(agreement.coherence() > 0.97);
     assert!(agreement.phase().abs() < 0.05);
     assert!(agreement.power_ratio_db().abs() < 0.3);
+}
+
+/// The same at 40 MHz: the lowlands of Tokyo, near sea level. One sample too many or too few
+/// in the replica, or another range delay, would show here.
+#[test]
+fn calibrated_city_at_40_mhz_matches_the_official_image() {
+    let products = (
+        "NISAR_L0_PR_RRSD_037_139_A_156S_20261208T195623_20261208T195739_P05036_F_J_001.h5",
+        "NISAR_L1_PR_RSLC_037_139_A_019_4005_DHDH_A_20261208T195626_20261208T195651_P05036_N_P_J_001.h5",
+    );
+    let ancillary = [
+        "NISAR_ANC_J_PR_MOE_20261209T132336_20261207T205942_20261209T025942.xml",
+        "NISAR_ANC_L_PR_NRP_20261210T024342_20261208T185942_20261210T002942.xml",
+    ];
+    // The geoid (EGM2008), 36.0 m, and the mean of the terrain in Copernicus GLO-30, 4.4 m.
+    let Some(agreement) = independent(products, ancillary, 40.4, (33900, 6500)) else {
+        return;
+    };
+    assert!(agreement.coherence() > 0.96);
+    assert!(agreement.phase().abs() < 0.1);
+    assert!(agreement.power_ratio_db().abs() < 0.4);
 }

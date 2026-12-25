@@ -90,6 +90,18 @@ impl BackprojectionConfig {
     }
 }
 
+/// What the back-projectors can be told of each pixel besides its position. The default
+/// changes nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Correction {
+    /// Length by which the echoes come later than the geometry says, as they do through
+    /// the atmosphere, m, the same in all pulses. Added to the range, both where the echo
+    /// is looked up and in the phase.
+    pub delay: f64,
+    /// Added to [`Beam::centre`] for this pixel. No effect without a beam.
+    pub squint: f64,
+}
+
 /// Scaling of the image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Normalisation {
@@ -144,7 +156,9 @@ impl Beam {
     /// As [`crate::bp_cpu::backproject_with`].
     pub fn weights(&self, trajectory: &Trajectory, x: Vec3) -> Vec<f64> {
         let track = BeamTrack::new(trajectory, *self);
-        (0..trajectory.len()).map(|n| track.weight(n, x)).collect()
+        (0..trajectory.len())
+            .map(|n| track.turned_weight(n, x, 0.0))
+            .collect()
     }
 
     /// Weight at `q` (see the module docs) of a pulse with `edge = 1 / dq`.
@@ -304,9 +318,11 @@ impl<'a> Track<'a> {
         }
     }
 
-    /// Weight of pulse `n` at `x`.
-    pub fn weight(&self, n: usize, x: Vec3) -> f64 {
-        self.beam.as_ref().map_or(1.0, |beam| beam.weight(n, x))
+    /// Weight of pulse `n` at `x`, with [`Correction::squint`].
+    pub fn turned_weight(&self, n: usize, x: Vec3, squint: f64) -> f64 {
+        self.beam
+            .as_ref()
+            .map_or(1.0, |beam| beam.turned_weight(n, x, squint))
     }
 
     /// The beam around `centre` in pulse `n`.
@@ -317,21 +333,39 @@ impl<'a> Track<'a> {
         self.beam.as_ref().expect("no beam").local(n, centre)
     }
 
-    /// Pulses outside of which no point within `radius` of `centre` has any weight.
-    pub fn pulses(&self, centre: Vec3, radius: f64) -> Range<usize> {
+    /// Pulses outside of which no point within `radius` of `centre` has any weight, if
+    /// [`Correction::squint`] is at most `squint` there.
+    pub fn turned_pulses(&self, centre: Vec3, radius: f64, squint: f64) -> Range<usize> {
         match &self.beam {
             None => 0..self.transmit.len(),
-            Some(beam) => beam.pulses(centre, radius),
+            Some(beam) => beam.turned_pulses(centre, radius, squint),
         }
     }
 
     /// Some of the pulses `used` that have all points within `radius` of `centre`
     /// inside the beam with their whole interval: nearly all of these, in practice.
-    pub fn inner_pulses(&self, centre: Vec3, radius: f64, used: &Range<usize>) -> Range<usize> {
+    /// `squint` is as in [`Self::turned_pulses`].
+    pub fn turned_inner_pulses(
+        &self,
+        centre: Vec3,
+        radius: f64,
+        squint: f64,
+        used: &Range<usize>,
+    ) -> Range<usize> {
         match &self.beam {
             None => used.clone(),
-            Some(beam) => beam.inner_pulses(centre, radius, used),
+            Some(beam) => beam.turned_inner_pulses(centre, radius, squint, used),
         }
+    }
+
+    #[cfg(test)]
+    fn weight(&self, n: usize, x: Vec3) -> f64 {
+        self.turned_weight(n, x, 0.0)
+    }
+
+    #[cfg(test)]
+    fn pulses(&self, centre: Vec3, radius: f64) -> Range<usize> {
+        self.turned_pulses(centre, radius, 0.0)
     }
 
     /// Whether pulses inside the beam have different weights.
@@ -530,12 +564,28 @@ impl<'a> BeamTrack<'a> {
         }
     }
 
+    #[cfg(test)]
     fn weight(&self, n: usize, x: Vec3) -> f64 {
-        let local = self.local(n, x);
-        self.beam.weight(local.offset, local.edge)
+        self.turned_weight(n, x, 0.0)
     }
 
+    #[cfg(test)]
     fn pulses(&self, centre: Vec3, radius: f64) -> Range<usize> {
+        self.turned_pulses(centre, radius, 0.0)
+    }
+
+    #[cfg(test)]
+    fn inner_pulses(&self, centre: Vec3, radius: f64, used: &Range<usize>) -> Range<usize> {
+        self.turned_inner_pulses(centre, radius, 0.0, used)
+    }
+
+    fn turned_weight(&self, n: usize, x: Vec3, squint: f64) -> f64 {
+        let local = self.local(n, x);
+        let q = local.offset - squint / self.beam.width;
+        self.beam.weight(q, local.edge)
+    }
+
+    fn turned_pulses(&self, centre: Vec3, radius: f64, squint: f64) -> Range<usize> {
         let n = self.positions.len();
         // Number of pulses from pulse `i` on, in either direction, that can be passed
         // over because all points within the radius are outside the beam; 0 if some
@@ -552,6 +602,7 @@ impl<'a> BeamTrack<'a> {
             // Half the interval of a pulse belongs to the beam, and the width of the
             // tile. The last term is for rounding, on the device too.
             let reach = 0.5 * self.beam.width
+                + squint
                 + 0.5 * rate
                 + radius / (range - radius)
                 + 1e-5 * self.beam.width;
@@ -582,9 +633,15 @@ impl<'a> BeamTrack<'a> {
         first..last + 1
     }
 
-    fn inner_pulses(&self, centre: Vec3, radius: f64, used: &Range<usize>) -> Range<usize> {
+    fn turned_inner_pulses(
+        &self,
+        centre: Vec3,
+        radius: f64,
+        squint: f64,
+        used: &Range<usize>,
+    ) -> Range<usize> {
         // Number of pulses from pulse `i` on that certainly are inside, by the bounds of
-        // `pulses`; 0 if this one may not be.
+        // `turned_pulses`; 0 if this one may not be.
         let inside = |i: usize| -> usize {
             let range = self.positions[i].distance(centre);
             if radius > 0.25 * range {
@@ -594,6 +651,7 @@ impl<'a> BeamTrack<'a> {
             let s = u.dot(self.pulses[i].heading);
             let rate = self.longest_step / (0.5 * range) + self.largest_turn;
             let reach = 0.5 * self.beam.width
+                - squint
                 - 0.5 * rate
                 - radius / (range - radius)
                 - 1e-5 * self.beam.width;

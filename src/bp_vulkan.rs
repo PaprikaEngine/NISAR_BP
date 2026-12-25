@@ -64,6 +64,26 @@
 //! rounding errors are those of the table. The unit tests of [`crate::aperture`] measure
 //! 1e-5 rad.
 //!
+//! ## Corrections of the pixels
+//!
+//! [`VulkanBackprojector::backproject_corrected`] adds a length `d` to the range of each
+//! pixel, the same in all pulses: the delay in the atmosphere, some 3 m, which varies
+//! from pixel to pixel with the height of the ground and the angle of incidence.
+//!
+//! - Its phase, `4π d / λ`, is common to all terms of the sum. The CPU applies it to the
+//!   finished sum in `f64`, so it adds nothing to the errors above.
+//! - Where the echo is looked up the shader needs it. It gets `d` in range samples as
+//!   part of the pixel and adds it to `ΔR` in samples. With `s = |δ| / spacing` the
+//!   conversion of `ΔR` already leaves up to `13 ε s`, 1.2e-4 samples for `|δ|` = 116 m
+//!   and a spacing of 1.56 m (40 MHz, samples doubled). Rounding `d / spacing` = 2, and
+//!   the addition, leave `0.5 ε 2 + ε (s + 2)`, 1e-5 samples more. A band-limited signal
+//!   changes by at most `π` times its amplitude per sample, so all this is below 4e-4 of
+//!   the amplitude per pulse, and not systematic from pulse to pulse.
+//!
+//! It also turns the beam for each pixel. This is another term of `q` below, in units of
+//! the width. It is exact but for one more rounding. The pulses skipped and those without
+//! weights allow for the largest turn in the tile.
+//!
 //! ## Beam
 //!
 //! The position `q` of a pixel in the beam ([`crate::aperture`]) is linearised around
@@ -139,7 +159,7 @@ use num_complex::{Complex32, Complex64};
 use rayon::prelude::*;
 
 use crate::{
-    aperture::{BackprojectionConfig, Normalisation, Track},
+    aperture::{BackprojectionConfig, Correction, Normalisation, Track},
     data::{RangeAxis, RangeCompressedData},
     geometry::{Trajectory, Vec3},
     interp::{KernelPolynomials, SincInterpolator},
@@ -399,7 +419,11 @@ impl VulkanBackprojector {
             return Err(VulkanError::InvalidInput("non-finite position".into()));
         }
         let config = BackprojectionConfig::default();
-        self.start(data, &config, pixels, interpolator, || {
+        let places = Places {
+            pixels,
+            corrections: &[],
+        };
+        self.start(data, &config, places, interpolator, || {
             Track::stationary(positions)
         })
     }
@@ -415,24 +439,53 @@ impl VulkanBackprojector {
         interpolator: &SincInterpolator,
         config: &BackprojectionConfig,
     ) -> Result<(Vec<Complex64>, Stats)> {
+        self.backproject_corrected(data, trajectory, pixels, &[], interpolator, config)
+    }
+
+    /// [`Self::backproject_with`] with a correction for each pixel; see
+    /// [`crate::bp_cpu::backproject_corrected`] for the definition and the panics.
+    pub fn backproject_corrected(
+        &self,
+        data: &RangeCompressedData,
+        trajectory: &Trajectory,
+        pixels: &[Vec3],
+        corrections: &[Correction],
+        interpolator: &SincInterpolator,
+        config: &BackprojectionConfig,
+    ) -> Result<(Vec<Complex64>, Stats)> {
         assert_eq!(
             trajectory.len(),
             data.n_pulses(),
             "one antenna position per pulse"
         );
-        self.start(data, config, pixels, interpolator, || {
+        assert!(corrections.is_empty() || corrections.len() == pixels.len());
+        if !(corrections.iter()).all(|c| c.delay.is_finite() && c.squint.is_finite()) {
+            return Err(VulkanError::InvalidInput("non-finite correction".into()));
+        }
+        let places = Places {
+            pixels,
+            corrections,
+        };
+        let (mut image, stats) = self.start(data, config, places, interpolator, || {
             Track::new(trajectory, data.range_axis(), config)
-        })
+        })?;
+        let phase_per_metre = 4.0 * PI / data.wavelength();
+        image
+            .par_iter_mut()
+            .zip(corrections)
+            .for_each(|(v, c)| *v *= Complex64::cis(phase_per_metre * c.delay));
+        Ok((image, stats))
     }
 
     fn start<'a>(
         &self,
         data: &RangeCompressedData,
         config: &BackprojectionConfig,
-        pixels: &[Vec3],
+        places: Places,
         interpolator: &SincInterpolator,
         track: impl FnOnce() -> Track<'a>,
     ) -> Result<(Vec<Complex64>, Stats)> {
+        let pixels = places.pixels;
         if !pixels.iter().all(|p| p.is_finite()) {
             return Err(VulkanError::InvalidInput("non-finite position".into()));
         }
@@ -444,8 +497,8 @@ impl VulkanBackprojector {
         }
         let track = track();
         match self.config.precision {
-            Precision::F32 => self.run::<f32>(data, &track, config, pixels, interpolator),
-            Precision::F64 => self.run::<f64>(data, &track, config, pixels, interpolator),
+            Precision::F32 => self.run::<f32>(data, &track, config, places, interpolator),
+            Precision::F64 => self.run::<f64>(data, &track, config, places, interpolator),
         }
     }
 
@@ -454,9 +507,10 @@ impl VulkanBackprojector {
         data: &RangeCompressedData,
         track: &Track,
         config: &BackprojectionConfig,
-        pixels: &[Vec3],
+        places: Places,
         interpolator: &SincInterpolator,
     ) -> Result<(Vec<Complex64>, Stats)> {
+        let pixels = places.pixels;
         let axis = *data.range_axis();
         let taps = interpolator.taps();
         let mut stats = Stats::default();
@@ -474,8 +528,11 @@ impl VulkanBackprojector {
             .tiles
             .par_iter()
             .map(|tile| {
-                let used = track.pulses(tile.centre, radius);
-                let inner = track.inner_pulses(tile.centre, radius, &used);
+                let own = tiling.order[tile.pixels.clone()].iter();
+                let squints = own.map(|&i| places.correction(i).squint.abs());
+                let squint = squints.fold(0.0, f64::max);
+                let used = track.turned_pulses(tile.centre, radius, squint);
+                let inner = track.turned_inner_pulses(tile.centre, radius, squint, &used);
                 (used, inner)
             })
             .unzip();
@@ -487,6 +544,7 @@ impl VulkanBackprojector {
         };
         let (most_pixels, most_tiles) = (most(|c| c.pixels.len()), most(|c| c.tiles.len()));
         let beam = config.beam;
+        let scales = (axis.spacing, beam.map_or(1.0, |b| b.width));
         let taper = track.is_tapered();
 
         let entries = most_tiles * batch_len;
@@ -569,7 +627,7 @@ impl VulkanBackprojector {
             if slot.tiles != tiles {
                 profile.time("gpu: pixels", || {
                     let to = slot.buffer(PIXELS).write(chunk.pixels.len());
-                    fill_pixels::<T>(to, tiles, &tiling, pixels);
+                    fill_pixels::<T>(to, tiles, &tiling, places, scales);
                     transfers.push((PIXELS, chunk.pixels.len() * size_of::<Pixel<T>>()));
                 });
                 slot.tiles = tiles.to_vec();
@@ -1009,11 +1067,27 @@ impl Real for f64 {
     }
 }
 
+/// The pixels, and their corrections, or none.
+#[derive(Clone, Copy)]
+struct Places<'a> {
+    pixels: &'a [Vec3],
+    corrections: &'a [Correction],
+}
+
+impl Places<'_> {
+    fn correction(&self, pixel: u32) -> Correction {
+        let correction = self.corrections.get(pixel as usize);
+        correction.copied().unwrap_or_default()
+    }
+}
+
 /// `Pixel` of the shader.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Pixel<T> {
     offset: [T; 3],
+    delay: T,
+    squint: T,
     tile: u32,
 }
 
@@ -1078,15 +1152,19 @@ fn fill_pixels<T: Real>(
     to: &mut [MaybeUninit<Pixel<T>>],
     tiles: &[usize],
     tiling: &Tiling,
-    pixels: &[Vec3],
+    places: Places,
+    (sample_spacing, beam_width): (f64, f64),
 ) {
     let mut to = to.iter_mut();
     for (tile_index, &tile) in tiles.iter().enumerate() {
         let tile = &tiling.tiles[tile];
         for &i in &tiling.order[tile.pixels.clone()] {
-            let offset = pixels[i as usize] - tile.centre;
+            let offset = places.pixels[i as usize] - tile.centre;
+            let Correction { delay, squint } = places.correction(i);
             to.next().expect("one place per pixel").write(Pixel {
                 offset: [offset.x, offset.y, offset.z].map(T::from_f64),
+                delay: T::from_f64(delay / sample_spacing),
+                squint: T::from_f64(squint / beam_width),
                 tile: tile_index as u32,
             });
         }
@@ -1445,8 +1523,8 @@ mod tests {
     #[test]
     fn layouts_match_the_shader() {
         // Strides from the SPIR-V, see `spirv-dis`.
-        assert_eq!(size_of::<Pixel<f32>>(), 16);
-        assert_eq!(size_of::<Pixel<f64>>(), 32);
+        assert_eq!(size_of::<Pixel<f32>>(), 24);
+        assert_eq!(size_of::<Pixel<f64>>(), 48);
         assert_eq!(size_of::<TilePulse<f32>>(), 32);
         assert_eq!(size_of::<TilePulse<f64>>(), 56);
         assert_eq!(size_of::<TileBeam<f32>>(), 20);

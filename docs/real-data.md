@@ -47,8 +47,7 @@ an image. `--backend vulkan` uses a GPU.
   to be asked for with `--rfi on`. Phase and scale of `--ext-cal` are applied only
   together with the pattern, as isce3's files assume; the delay always is.
 - All corrections are applied to the echoes, before back-projection, or are a factor for
-  each pixel afterwards. They are the same for both backends, and for any division into blocks,
-  except that echoes are looked up with one atmospheric delay per block
+  each pixel afterwards. They are the same for both backends, and for any division into blocks
   ([tokyo.md](tokyo.md#gpu-blocks-and-interpolation)).
 
 Changed since the first version:
@@ -56,6 +55,8 @@ Changed since the first version:
 - `--doppler attitude` tabulates the centroid as isce3 does, for the azimuth *angle* 0.9°
   in the frame of the antenna instead of a cone around its axis, and uses the attitude of
   the RSLC if one is given, instead of always that of the L0B.
+- The atmospheric delay, the beam and the compensation of the pulse density are those of each
+  pixel instead of each block. See "With a delay for each pixel" below.
 - The default interpolation is `2x6` instead of 32 taps, which changes images slightly;
   see [performance.md](performance.md) and "With the present defaults" below.
 
@@ -147,6 +148,23 @@ coverage of 0.4 to 0.8, the coherence is 0.90 to 0.98 instead of 0.58 to 0.93. N
 with a coverage of almost 0 now hold something, made from a few pulses and too bright. These
 raise the power of A/HV by 0.4 dB in that part, and lower its coherence from 0.84 to 0.81.
 `--min-coverage` removes them.
+
+### With a delay for each pixel
+
+The tables above were made while echoes were looked up with the atmospheric delay of the middle of the
+block. With that of each pixel, the offset in range over land is gone, and all else is the same:
+
+| | Along track | Slant range | Coherence | Phase | Power |
+|---|---|---|---|---|---|
+| Harbour, A/HH, before | +0.012 m | +0.024 m | 0.990 | -0.006 rad | +0.09 dB |
+| ... now | +0.012 m | +0.002 m | 0.990 | -0.004 rad | +0.09 dB |
+| Harbour, A/HV, before | +0.010 m | +0.023 m | 0.973 | -0.005 rad | +0.14 dB |
+| ... now | +0.009 m | +0.001 m | 0.973 | -0.004 rad | +0.14 dB |
+| Lines 3000 to 3024, A/HH, before | +0.003 m | +0.005 m | 0.963 | -0.004 rad | +0.11 dB |
+| ... now | +0.002 m | -0.000 m | 0.963 | -0.004 rad | +0.11 dB |
+
+In the strip no part changes by more than 0.0002 in coherence, 0.001 rad or 0.01 dB. (The coherence is that of
+all pixels, including those recorded only partly.)
 
 A larger area of sea, lines 5000 to 5256 and samples 1000 to 17384 (4.2 million pixels, A/HH,
 on lavapipe): coherence 0.982, phase -0.003 rad, power +0.11 dB, offsets -0.001 m and
@@ -311,7 +329,7 @@ Each line is the harbour patch with one setting changed, before the corrections 
 - **The first 615 pulses are invalid**: `calType` 255 and no valid sub-swath, though
   the samples are not zero. 14 more pulses are for calibration.
 - **`basebandPhaseCorrection`** is the constant 2.880 rad here, as the receive window
-  never moves. How it acts across a move remains untested.
+  never moves. Across a move it is right, too: [tokyo.md](tokyo.md#where-the-receive-window-moves).
 - **The chirp is as expected.** An early correlation of only 0.955 with
   `chirpWaveform` came from `l0b_info`, which was off by 0.2 samples. It is 1.0000.
 
@@ -375,12 +393,14 @@ at L band the latter can be metres.
 Unexplained:
 
 - 0.012 m along track over land, 0.3 % of a pixel.
-- In HV over the sea the coherent part of our amplitude is 0.3 dB below the RSLC's, while
-  the power agrees to 0.1 dB. Over land it is 0.1 dB, and in HH there is less than 0.06 dB.
-- A coherence of 0.98 instead of 1 over the sea, although isce3's functions reach
-  1.00000 with the same input. The largest difference in method that is left is that
-  isce3 resamples the pulses to a uniform interval (`BLU`) and fills the gaps thereby,
-  while we back-project the pulses as they are. That this is the cause was not shown.
+
+Explained since, in [tokyo.md](tokyo.md#why-the-coherence-is-098-and-not-1):
+
+- A coherence of 0.98 instead of 1. isce3 resamples the pulses to a uniform interval (`BLU`) and fills
+  the gaps thereby, while we back-project the pulses as they are. From pulse times and gaps
+  alone this predicts 0.990 for clutter and 0.971 for receiver noise.
+- In HV over the sea the coherent part of our amplitude is up to 0.3 dB below the RSLC's. HV over the
+  sea is largely noise, for which the same calculation gives -0.4 dB, against -0.1 dB for clutter.
 
 Not verified:
 
@@ -388,8 +408,8 @@ Not verified:
   calibration values are taken over from NISAR.
 - VV and VH, which this acquisition does not have.
 - Changes of the pulse mode within an aperture; right-looking or descending passes; a bandwidth of
-  80 MHz. [tokyo.md](tokyo.md) covers 40 MHz and moves of the receive window, without an RSLC.
-- Terrain of high relief. The island is low.
+  80 MHz. [tokyo.md](tokyo.md) covers 40 MHz and moves of the receive window.
+- Terrain of high relief. The island is low; one patch at Mount Fuji is in [tokyo.md](tokyo.md).
 
 Missing for a full product:
 

@@ -1493,3 +1493,66 @@ fn corrections_do_not_depend_on_blocks_or_backend() {
         Err(e) => panic!("{e}"),
     }
 }
+
+/// The delay of the atmosphere and the direction of the beam are those of each pixel, not
+/// of the block that it is in: any division into blocks gives the same image.
+#[test]
+fn image_does_not_depend_on_the_blocks() {
+    let scene = scene_with(
+        PULSES,
+        ChirpDirection::Up,
+        Encoding::Single,
+        Timing::LightTime,
+    );
+    let path = write(&scene.product, "any_blocks");
+    let file = L0bFile::open(path.as_ref()).unwrap();
+    let channel = file.channel(HV).unwrap();
+    let orbit = file.orbit(channel.epoch()).unwrap();
+    let target = scene.ground.point(TARGET.0, TARGET.1);
+    let state = orbit.state(MIDDLE).unwrap();
+    let ahead = state.velocity.normalized();
+    // Up and down, where the delay of the atmosphere changes most: by 0.3 m here.
+    let up = target.normalized();
+    let pixels: Vec<Vec3> = (-4..=4)
+        .flat_map(|i| (-4..=4).map(move |j| (f64::from(i), f64::from(j))))
+        .map(|(i, j)| target + up * (100.0 * i) + ahead * (2.0 * j))
+        .collect();
+    let settings = Settings {
+        azimuth_resolution: 9.0,
+        troposphere: true,
+        ..Settings::nisar(Centroid::Doppler(0.0))
+    };
+    let focuser = Focuser::new(&channel, &orbit, settings).unwrap();
+    let focus = |backend: &Backend, size: usize| -> Vec<Complex64> {
+        let block = |pixels: &[Vec3]| {
+            let mut cache = EchoCache::new(None);
+            let prepared = focuser.prepare(&mut cache, pixels.to_vec()).unwrap();
+            focuser.project(backend, prepared).unwrap().image
+        };
+        pixels.chunks(size).flat_map(block).collect()
+    };
+    let whole = focus(&Backend::Cpu, pixels.len());
+    let peak = whole.iter().map(|v| v.norm()).fold(0.0, f64::max);
+    assert!(peak > 0.0);
+    let largest = |image: &[Complex64]| {
+        let off = image.iter().zip(&whole).map(|(a, b)| (a - b).norm());
+        off.fold(0.0, f64::max) / peak
+    };
+    for size in [27, 9, 1] {
+        let off = largest(&focus(&Backend::Cpu, size));
+        println!("blocks of {size}: {off:.1e}");
+        assert!(off < 1e-4);
+    }
+    match VulkanBackprojector::new(VulkanConfig::default()) {
+        Ok(vulkan) => {
+            let backend = Backend::Vulkan(Box::new(vulkan));
+            for size in [pixels.len(), 9] {
+                let off = largest(&focus(&backend, size));
+                println!("Vulkan, blocks of {size}: {off:.1e}");
+                assert!(off < 1e-3);
+            }
+        }
+        Err(VulkanError::Unavailable(e)) => eprintln!("SKIPPED the Vulkan part: {e}"),
+        Err(e) => panic!("{e}"),
+    }
+}

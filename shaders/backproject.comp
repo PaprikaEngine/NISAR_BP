@@ -52,6 +52,10 @@ COEFFICIENTS(ODD3, 34, 35, 36, 37)
 struct Pixel {
     // Position relative to the centre of its tile, m.
     REAL x, y, z;
+    // Delay of the echoes besides that of the distance, in range samples.
+    REAL delay;
+    // Direction of its beam relative to that of the others, in widths of the beam.
+    REAL squint;
     uint tile;
 };
 
@@ -164,7 +168,7 @@ void main() {
         REAL weight = REAL(1.0);
         if (BEAM && (TAPER || n < inner_begin || n >= inner_end)) {
             TileBeam b = tile_beams[row + n];
-            REAL q = abs(b.offset + dot(VEC3(b.gx, b.gy, b.gz), delta));
+            REAL q = abs(b.offset + (dot(VEC3(b.gx, b.gy, b.gz), delta) - pixel.squint));
             REAL covered = (REAL(0.5) - q) * b.edge + REAL(0.5);
             if (!(covered > REAL(0.0))) {
                 continue;
@@ -182,7 +186,7 @@ void main() {
         REAL x = REAL(2.0) * dot(VEC3(t.ux, t.uy, t.uz), delta) + delta2 * t.inv_r0;
         REAL dr = x / (REAL(1.0) + sqrt(REAL(1.0) + x * t.inv_r0));
 
-        REAL position = t.fraction0 + dr * pc.samples_per_metre;
+        REAL position = t.fraction0 + (dr * pc.samples_per_metre + pixel.delay);
         REAL whole = floor(position);
         int first = t.index0 + int(whole) - int(TAPS / 2 - 1);
         // Same rule as on the CPU: the kernel has to lie within the samples.

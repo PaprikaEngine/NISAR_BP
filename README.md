@@ -19,8 +19,7 @@ Back-projection processing for NISAR, written in Rust with Vulkan (ash).
   Removes interference and the calibration tone, if asked to. On one acquisition the
   complex image agrees with the official RSLC product to 0.02 m, 0.01 rad and 0.2 dB, with
   a coherence of 0.98 over the sea and 0.99 over land: [docs/real-data.md](docs/real-data.md).
-  A second one, of Tokyo at 40 MHz, focuses to the theoretical resolution; there was no RSLC to
-  compare it with: [docs/tokyo.md](docs/tokyo.md).
+  So does a second one, of Tokyo at 40 MHz, with 0.98 over the city: [docs/tokyo.md](docs/tokyo.md).
 - Measures the position error of surveyed corner reflectors. No product with any was
   available yet.
 - Impulse-response analysis: peak position, -3 dB width, PSLR and ISLR along

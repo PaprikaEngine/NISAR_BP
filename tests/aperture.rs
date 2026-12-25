@@ -13,9 +13,10 @@ use nisar_bp::{
     analysis::{
         AxisResponse, CutSpec, IdealResponse, ImageDifference, ResolutionCells, measure_profile,
     },
-    aperture::{BackprojectionConfig, Beam, Normalisation},
+    aperture::{BackprojectionConfig, Beam, Correction, Normalisation},
+    bp_cpu,
     bp_vulkan::{Precision, VulkanConfig},
-    data::RangeCompressedData,
+    data::{RangeAxis, RangeCompressedData},
     geometry::{SPEED_OF_LIGHT, Timing, Vec3},
     interp::SincInterpolator,
     params::RadarParams,
@@ -490,4 +491,126 @@ fn selection_skips_most_of_a_strip() {
     assert_eq!((stats.dispatches, stats.pixel_pulses), (0, 0));
     // Tiles are small compared with the beam, so little more than necessary is done.
     assert!(work > 0.9 * 40_000.0 / used);
+}
+
+/// Corrections that differ from pixel to pixel by far more than they do in practice.
+fn corrections(n: usize, width: f64) -> Vec<Correction> {
+    let part = |i: usize, k: usize| (i * k % 97) as f64 / 96.0 - 0.5;
+    let correction = |i| Correction {
+        delay: 3.0 + 4.0 * part(i, 31),
+        squint: 0.2 * width * part(i, 59),
+    };
+    (0..n).map(correction).collect()
+}
+
+/// A delay is a shift of the range axis and a phase, and a squint is another beam: both
+/// can be had without corrections, one pixel at a time.
+#[test]
+fn corrections_of_the_pixels() {
+    let params = RadarParams::default();
+    let scene = strip(&params, 6000);
+    let target = (50.0, 20.0);
+    let data = echoes(&params, &scene, &[target], 200.0);
+    let pixels = grid(&scene, target, 7, 3.0).pixels();
+    let width = 0.6 * full_beam(&params);
+    let beam = Beam::from_angles(0.0, width).with_window(HAMMING);
+    let config = BackprojectionConfig::for_beam(beam);
+    let interpolator = SincInterpolator::default();
+    let corrections = corrections(pixels.len(), beam.width);
+    let image = bp_cpu::backproject_corrected(
+        &data,
+        &scene.trajectory,
+        &pixels,
+        &corrections,
+        &interpolator,
+        &config,
+    );
+    let one_by_one: Vec<Complex64> = pixels
+        .iter()
+        .zip(&corrections)
+        .map(|(&x, c)| {
+            let axis = data.range_axis();
+            let shifted = RangeAxis {
+                start: axis.start - c.delay,
+                ..*axis
+            };
+            let samples = (0..data.n_pulses()).flat_map(|n| data.pulse(n).to_vec());
+            let shifted = RangeCompressedData::new(samples.collect(), shifted, params.wavelength());
+            let turned = Beam {
+                centre: beam.centre + c.squint,
+                ..beam
+            };
+            let config = BackprojectionConfig::for_beam(turned);
+            let phase = 4.0 * PI * c.delay / params.wavelength();
+            focus(&shifted, &scene, &[x], &config)[0] * Complex64::cis(phase)
+        })
+        .collect();
+    let peak = one_by_one.iter().map(|v| v.norm()).fold(0.0, f64::max);
+    assert!(peak > 0.0);
+    for (a, b) in image.iter().zip(&one_by_one) {
+        assert!((a - b).norm() < 1e-6 * peak, "{a} {b}");
+    }
+}
+
+/// In both precisions, and without corrections where these are all zero.
+#[test]
+fn vulkan_agrees_with_the_cpu_on_corrections() {
+    let params = RadarParams::default();
+    let scene = strip(&params, 8000);
+    let target = (61.7, -48.2);
+    let data = echoes(&params, &scene, &[target], 400.0);
+    let mut pixels = grid(&scene, target, 25, 11.0).pixels();
+    pixels.extend(grid(&scene, target, 21, 0.7).pixels());
+    let beam = Beam::from_angles(0.0, 0.6 * full_beam(&params)).with_window(HAMMING);
+    let config = BackprojectionConfig::for_beam(beam);
+    let interpolator = SincInterpolator::default();
+    let corrections = corrections(pixels.len(), beam.width);
+    let reference = bp_cpu::backproject_corrected(
+        &data,
+        &scene.trajectory,
+        &pixels,
+        &corrections,
+        &interpolator,
+        &config,
+    );
+    for (precision, phase, magnitude, error) in [
+        (
+            Precision::F32,
+            GPU_PHASE_TOL,
+            GPU_MAGNITUDE_TOL,
+            GPU_ERROR_TOL,
+        ),
+        (Precision::F64, 1e-4, 1e-4, 1e-4),
+    ] {
+        let Some(vulkan) = vulkan(VulkanConfig {
+            precision,
+            ..VulkanConfig::default()
+        }) else {
+            continue;
+        };
+        let run = |corrections: &[Correction]| {
+            let track = &scene.trajectory;
+            let run = vulkan.backproject_corrected(
+                &data,
+                track,
+                &pixels,
+                corrections,
+                &interpolator,
+                &config,
+            );
+            run.unwrap().0
+        };
+        let difference = ImageDifference::new(&run(&corrections), &reference);
+        println!("{precision:?}: {difference}");
+        assert!(difference.bright > 0);
+        assert!(difference.max_phase < phase);
+        assert!(difference.max_magnitude < magnitude);
+        assert!(difference.max_error < error);
+        // Dispatches are sized by the time they take, so on a busy machine two runs of the
+        // same differ by rounding, too: some 1e-6.
+        let zero = run(&vec![Correction::default(); pixels.len()]);
+        let same = ImageDifference::new(&zero, &run(&[]));
+        println!("  corrections of zero: {same}");
+        assert!(same.max_error < 1e-5);
+    }
 }

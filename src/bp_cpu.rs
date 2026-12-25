@@ -6,7 +6,7 @@ use num_complex::Complex64;
 use rayon::prelude::*;
 
 use crate::{
-    aperture::{BackprojectionConfig, Normalisation, Track},
+    aperture::{BackprojectionConfig, Correction, Normalisation, Track},
     data::RangeCompressedData,
     geometry::{Trajectory, Vec3},
     grid::GroundGrid,
@@ -43,7 +43,8 @@ pub fn backproject(
         "one antenna position per pulse"
     );
     let track = Track::stationary(positions);
-    accumulate(data, &track, pixels, interpolator, Normalisation::None)
+    let none = Normalisation::None;
+    accumulate(data, &track, pixels, &[], interpolator, none)
 }
 
 /// Back-projects `data` onto arbitrary `pixels` as `config` says.
@@ -64,35 +65,63 @@ pub fn backproject_with(
     interpolator: &SincInterpolator,
     config: &BackprojectionConfig,
 ) -> Vec<Complex64> {
+    backproject_corrected(data, trajectory, pixels, &[], interpolator, config)
+}
+
+/// [`backproject_with`] with a [`Correction`] for each pixel, or none if this is empty:
+/// `R_n + delay` takes the place of `R_n`, and the beam is turned by `squint`.
+///
+/// # Panics
+/// As [`backproject_with`], and if the number of corrections is neither 0 nor that of the
+/// pixels.
+pub fn backproject_corrected(
+    data: &RangeCompressedData,
+    trajectory: &Trajectory,
+    pixels: &[Vec3],
+    corrections: &[Correction],
+    interpolator: &SincInterpolator,
+    config: &BackprojectionConfig,
+) -> Vec<Complex64> {
     assert_eq!(
         trajectory.len(),
         data.n_pulses(),
         "one antenna position per pulse"
     );
     let track = Track::new(trajectory, data.range_axis(), config);
-    accumulate(data, &track, pixels, interpolator, config.normalisation)
+    accumulate(
+        data,
+        &track,
+        pixels,
+        corrections,
+        interpolator,
+        config.normalisation,
+    )
 }
 
 fn accumulate(
     data: &RangeCompressedData,
     track: &Track,
     pixels: &[Vec3],
+    corrections: &[Correction],
     interpolator: &SincInterpolator,
     normalisation: Normalisation,
 ) -> Vec<Complex64> {
+    assert!(corrections.is_empty() || corrections.len() == pixels.len());
     let axis = data.range_axis();
     let phase_per_metre = 4.0 * PI / data.wavelength();
     pixels
         .par_iter()
-        .map(|&pixel| {
+        .enumerate()
+        .map(|(i, &pixel)| {
+            let Correction { delay, squint } = corrections.get(i).copied().unwrap_or_default();
             let mut sum = Complex64::ZERO;
             let mut weights = 0.0;
-            for n in track.pulses(pixel, 0.0) {
-                let weight = track.weight(n, pixel);
+            for n in track.turned_pulses(pixel, 0.0, squint.abs()) {
+                let weight = track.turned_weight(n, pixel, squint);
                 if weight == 0.0 {
                     continue;
                 }
-                let range = track.range(n, pixel);
+                let range = track.range(n, pixel) + delay;
                 if let Some(echo) = interpolator.interpolate(data.pulse(n), axis.index(range)) {
                     sum += echo * Complex64::cis(phase_per_metre * range) * weight;
                     weights += weight;
