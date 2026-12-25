@@ -257,6 +257,32 @@ fn transmit_weights(taps: &[Vec<Complex64>], cal_types: &[CalType]) -> Option<Ve
     Some(weights)
 }
 
+/// Loop-back measurements and kinds of the pulses of one transmitted polarisation, if pulses in
+/// H and V alternate (quad-pol). The telemetry then has a row for every pulse of either;
+/// `own` are the rows of the pulses in question, `other` those of the pulses in the other
+/// polarisation next to them. This is `chirpcorrelator_caltype_from_raw` of isce3.
+///
+/// Pulses without transmission are only among those of V in NISAR's products. The measurements
+/// made then hold for both polarisations, so a pulse whose neighbour is one takes its row.
+///
+/// In the one product read, the receivers of the transmitted polarisation see a signal at `own`
+/// that is 8 dB *weaker* than at `other`. It is `own` that is right nevertheless: with these the
+/// cross-sections of corner reflectors agree to 0.2 or 0.3 dB, with the others they scatter by 1.5
+/// (HH) and 4.7 dB (VV); see `docs/reflectors.md`.
+fn deinterleave(
+    taps: &[Vec<Complex64>],
+    kinds: &[CalType],
+    own: &[usize],
+    other: &[usize],
+) -> (Vec<Vec<Complex64>>, Vec<CalType>) {
+    let row = |(i, &r): (usize, &usize)| {
+        let silent = other.get(i).filter(|&&r| kinds[r].is_noise_only());
+        let row = *silent.unwrap_or(&r);
+        (taps[row].clone(), kinds[row])
+    };
+    own.iter().enumerate().map(row).unzip()
+}
+
 /// Mean over time of each channel of `rows` (`[pulse][channel]`), of the middle 90 %.
 ///
 /// isce3 means to drop the pulses with the 5 % smallest and largest amplitudes. What it
@@ -433,6 +459,40 @@ fn read_cal_types(file: &L0bFile, id: ChannelId) -> Result<Vec<CalType>> {
     Ok(codes.into_iter().map(CalType::from_code).collect())
 }
 
+/// Rows of the telemetry of all `total` pulses that belong to those of the polarisation `id.tx`
+/// and to those of the other one, from the counters of the pulses. `None` if these are not two
+/// sets that make up all rows.
+fn alternating_rows(
+    file: &L0bFile,
+    id: ChannelId,
+    total: usize,
+) -> Result<Option<(Vec<usize>, Vec<usize>)>> {
+    let counters = |tx: char| -> Result<Option<Vec<u32>>> {
+        let path = format!(
+            "RRSD/swaths/frequency{}/tx{tx}/rangeLineIndex",
+            id.frequency
+        );
+        l0b::optional(l0b::vector(file.hdf5(), &file.path(&path), None))
+    };
+    let other = if id.tx == 'H' { 'V' } else { 'H' };
+    let (Some(own), Some(other)) = (counters(id.tx)?, counters(other)?) else {
+        return Ok(None);
+    };
+    Ok(rows_of(&own, &other, total))
+}
+
+/// See [`alternating_rows`].
+fn rows_of(own: &[u32], other: &[u32], total: usize) -> Option<(Vec<usize>, Vec<usize>)> {
+    let first = *own.iter().chain(other).min()?;
+    let rows = |counters: &[u32]| -> Vec<usize> {
+        counters.iter().map(|&c| (c - first) as usize).collect()
+    };
+    let (own, other) = (rows(own), rows(other));
+    let mut all: Vec<usize> = own.iter().chain(&other).copied().collect();
+    all.sort_unstable();
+    all.into_iter().eq(0..total).then_some((own, other))
+}
+
 /// Frequency of the tone the radar feeds into its receivers, Hz, from telemetry.
 pub fn calibration_tone(file: &L0bFile, id: ChannelId) -> Result<f64> {
     let name = format!("DRT/MISC/CP_IFSW_CALTONE_PHASE_STEP_{}", id.rx);
@@ -579,8 +639,14 @@ impl AntennaPattern {
 
         // What was sent is measured with the co-polarised receivers.
         let copolar = ChannelId { rx: id.tx, ..id };
-        let taps = select(&read_taps(file, copolar, 2)?, &senders);
-        let kinds = read_cal_types(file, copolar)?;
+        let mut taps = select(&read_taps(file, copolar, 2)?, &senders);
+        let mut kinds = read_cal_types(file, copolar)?;
+        if taps.len() != n && kinds.len() == taps.len() {
+            let alternating = alternating_rows(file, id, taps.len())?;
+            if let Some((own, other)) = alternating {
+                (taps, kinds) = deinterleave(&taps, &kinds, &own, &other);
+            }
+        }
         let mut sent_weights = Some(taps)
             .filter(|t| t.len() == n && kinds.len() == n)
             .and_then(|taps| transmit_weights(&taps, &kinds))
@@ -802,6 +868,32 @@ mod tests {
         }
         assert!(close(weights[4][1], c(-0.6, 0.0)));
         assert!(transmit_weights(&taps[2..3], &[Lna]).is_none());
+    }
+
+    /// Telemetry of pulses that alternate between V and H, as in a quad-pol product.
+    #[test]
+    fn alternating_pulses_are_told_apart() {
+        use CalType::{Bypass, Hpa, Lna};
+        let c = |v: f64| vec![Complex64::new(v, 0.0)];
+        // Rows 0, 2, ... are counted as those of V. Row 2 is a measurement without
+        // transmission, and so is row 6.
+        let (v, h) = (vec![7, 9, 11, 13, 15], vec![8, 10, 12, 14]);
+        let (own, other) = rows_of(&h, &v, 9).unwrap();
+        assert_eq!(
+            (&own[..], &other[..]),
+            (&[1, 3, 5, 7][..], &[0, 2, 4, 6, 8][..])
+        );
+        assert_eq!(rows_of(&h, &v, 8), None);
+        assert_eq!(rows_of(&h, &h, 8), None);
+        let kinds = [Hpa, Hpa, Bypass, Hpa, Hpa, Hpa, Lna, Hpa, Hpa];
+        let taps: Vec<_> = (0..9).map(|i| c(f64::from(i))).collect();
+        let (rows, found) = deinterleave(&taps, &kinds, &own, &other);
+        assert_eq!(rows, [1.0, 2.0, 5.0, 6.0].map(c));
+        assert_eq!(found, [Hpa, Bypass, Hpa, Lna]);
+        // The pulses of V, of which there is one more.
+        let (rows, found) = deinterleave(&taps, &kinds, &other, &own);
+        assert_eq!(rows, [0.0, 2.0, 4.0, 6.0, 8.0].map(c));
+        assert_eq!(found, [Hpa, Bypass, Hpa, Lna, Hpa]);
     }
 
     #[test]

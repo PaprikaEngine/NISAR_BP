@@ -32,8 +32,8 @@ Both were followed as they are.
 | `TEC`, JSON | `NISAR_TEC` | `--tec` | `ionosphere::TecFile` | electron content, see below |
 | `CORNER_REFLECTORS`, CSV | `NISAR_ANC_AUX` | `reflectors --csv` | `reflectors` | surveyed positions, dates, velocities, validity |
 
-Only the versions in the first table, and versions 004 to 008 of the reflectors, were
-read. Other kinds of orbit and attitude files should have the same layout; this was not
+Only the versions in the first table, versions 004 to 008 of the reflectors, and one precise orbit (`POE`)
+and pointing (`PRP`) were read. These have the same layout as `MOE` and `NRP`; `NOE`, `FOE` and `FRP` were not
 tried.
 
 Details that are easy to get wrong:
@@ -46,7 +46,8 @@ Details that are easy to get wrong:
   [real-data.md](real-data.md).
 - **`Differential Phase` is subtracted**: the image is multiplied by `exp(-j phase)`.
 - **`INT_CAL` holds no delay** for the image. The delays in `EXT_CAL` are measurements on
-  corner reflectors in Oklahoma, as its notes say.
+  corner reflectors in Oklahoma, as its notes say: averages from 20 November 2025 to 17 February 2026, corrected for the
+  ionosphere. A test there is therefore partly circular ([reflectors.md](reflectors.md#second-site-oklahoma)).
 - **The azimuth angle of the beam, 0.9°, is in none of these files as a number.** isce3
   has it in its default configuration, with the remark that it should move to a file.
   The azimuth cuts in `ANTPAT` agree with it: all 12 beams peak at 0.9° (they are given

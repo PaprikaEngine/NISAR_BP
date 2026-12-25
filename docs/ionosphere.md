@@ -21,7 +21,9 @@ nisar-bp ionosphere --input L0B.h5 --orbit MOE.xml --tec FILE   # only print the
 | Rosamond, slant range, before | +1.670 ± 0.028 m |
 | ... with a map forecast by a day (share 0.71) and the tide of the solid Earth | **-0.118 ± 0.027 m**, but the correction itself is uncertain by **some 0.5 m** |
 | Rosamond, along the track, before and after | -0.180 ± 0.064 m, **-0.217 ± 0.064 m**; other maps give down to -0.87 m |
-| Offset between bands A and B | **not** explained: the ionosphere gives +0.1 to +0.2 m, observed are -3.8 to -18.2 m |
+| Offset between bands A and B | **not** explained: the ionosphere gives +0.1 to +0.2 m, observed are -18.2 to +3.2 m |
+| Oklahoma, slant range, before and after, NISAR's file and tide | +1.194 ± 0.080 m, **+0.019 ± 0.071 m**; with CODE's rapid map x 0.71 -0.99 m |
+| Oklahoma, along the track | +0.125 ± 0.116 m, +0.261 ± 0.225 m: the shift from NISAR's file **doubles the scatter** |
 
 The reflector numbers in this table and under "Rosamond" were measured with `--balance gaps`. Gaps are now filled by default
 ([gaps.md](gaps.md)); with that, the corrected ensemble of A/HH is **-0.209 ± 0.061 m along the track and -0.120 ± 0.026 m in range**
@@ -159,8 +161,9 @@ differ by 0.3 to 1.1 m, and along the track not even the sign agrees.
 | Tokyo | +0.11 to +0.15 | +0.16 to +0.19 | -7.2 to -8.9 |
 | Tanegashima | +0.09 to +0.10 | +0.16 to +0.20 | -18.2 |
 | Rosamond | | +0.14 | -3.8 |
+| Oklahoma | +0.11 | | +3.2 |
 
-It has the wrong sign and is 20 to 200 times too small; from near to far range at Tokyo it changes by +0.04 m where
+It is 20 to 200 times too small, with the wrong sign except in Oklahoma; from near to far range at Tokyo it changes by +0.04 m where
 -1.6 m are observed. Correcting it makes the disagreement slightly larger.
 
 **In an image.** A patch of Tokyo (A/HH, 256 x 512 pixels at 908 km) focused with NISAR's file is displaced from the
@@ -237,11 +240,19 @@ nisar-bp reflectors --csv /data/anc/NISAR_ANC_CORNER_REFLECTORS_008.csv --channe
 default); add `--balance gaps` to compare with the table above. The two files for other
 days are refused.
 
+## Oklahoma
+
+The only pass with reflectors and NISAR's own file ([reflectors.md](reflectors.md#electron-content)). Below the satellite the file has 3.0 TECU,
+0.63 of its total, but only **0.35 of CODE's rapid map**, 8.7 TECU. With the file the range comes out at +0.02 m, with the
+map and 0.71 at -0.99 m. NISAR fitted its range delay on these reflectors after correcting the ionosphere, presumably with
+such files. So this shows that **the delays and the files belong together**, not that the electron content is right.
+With maps, a share of 0.35 to 0.45 fits the delays better than the 0.71 used at Rosamond.
+
 ## Not verified
 
 - The absolute electron content. NISAR's files and the maps disagree by more than the reflectors would need.
 - The share below the satellite at Rosamond on that day.
-- NISAR's file at Rosamond; the shift along the track against anything on the ground.
+- NISAR's file at Rosamond. The shift along the track: on 4 reflectors in Oklahoma it made the scatter worse.
 - isce3 was read, not run. The comparison is with its formulas at the samples of the file.
 - A flagged pass, right-looking geometry, versions of the TEC file other than 015.
 - Ionospheric structure smaller than some 70 km, which neither source has, and scintillation.

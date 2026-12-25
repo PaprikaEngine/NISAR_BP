@@ -409,10 +409,10 @@ Not verified:
 
 - **Absolute position and radiometry** of this scene. All calibration values are taken over
   from NISAR. [reflectors.md](reflectors.md) has corner reflectors in another one.
-- VV and VH, which this acquisition does not have.
+- VV and VH, which this acquisition does not have. VV is in [reflectors.md](reflectors.md#second-site-oklahoma).
 - Changes of the pulse mode within an aperture; right-looking passes; a bandwidth of 80 MHz.
   [tokyo.md](tokyo.md) covers 40 MHz and moves of the receive window, [reflectors.md](reflectors.md)
-  a descending pass.
+  a descending pass and one in quad-pol.
 - Terrain of high relief. The island is low; one patch at Mount Fuji is in [tokyo.md](tokyo.md).
 
 Missing for a full product:

@@ -25,7 +25,10 @@ Back-projection processing for NISAR, written in Rust with Vulkan (ash).
 - Predicts which surveyed corner reflectors an L0B product has, focuses a patch around each, and measures
   its position, response and cross-section. On 13 at Rosamond, California, at 40 MHz the images are 0.17 m
   off along the track and 1.67 m in slant range; with the ionosphere (from a forecast map, uncertain by
-  some 0.5 m) and the tide of the solid Earth corrected, -0.12 m in range. The 5 MHz band is off by 5.6 m, partly unexplained:
+  some 0.5 m) and the tide of the solid Earth corrected, -0.12 m in range. On 4 in Oklahoma, at 20 MHz in quad-pol,
+  they are 1.19 m off in range, and 0.02 m with NISAR's TEC file and the tide. That is partly circular, as NISAR's range delay was fitted on
+  the reflectors there; along the track it is 0.1 to 0.3 m. The 5 MHz band is off in range by +3.9 m on one site and -3.2 m on the other
+  after correction, unexplained:
   [docs/reflectors.md](docs/reflectors.md).
 - Corrects the delay in the ionosphere, on request, with NISAR's own TEC files as isce3 does, or
   with global maps: [docs/ionosphere.md](docs/ionosphere.md).

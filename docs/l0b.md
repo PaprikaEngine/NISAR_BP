@@ -145,13 +145,22 @@ A second real file (cycle 37, December 2026; 40 + 5 MHz, HH and HV, 76 s) has th
 by item. It has no pulses with `calType` 255. The receive window moves every 10 s; `slantRange` stays
 the same for all pulses, and the valid samples begin elsewhere.
 
+A quad-pol file (cycle 34, October 2026; 20 MHz with HH, HV, VH and VV, and 5 MHz with HH and HV, 73 s, ascending):
+
+- Pulses in H and V alternate. `txH` and `txV` have their own times and `rangeLineIndex`, which count
+  in steps of 2, and a pulse in H has one in V next to it. The interval is constant, so the gaps are at fixed ranges.
+- **The loop-back measurements in the telemetry have a row for every pulse in either polarisation**, `calType` too. They are told
+  apart by `rangeLineIndex` (`src/antenna.rs`). Measurements without transmission are only among the pulses in V.
+- `frequencyB/txV` is there, with arrays of samples, but with a carrier and a bandwidth of 0: band B is sent in H only.
+- The attributes `description` and `isReceiveOnly` of the samples name the wrong transmitted polarisation. The names of the
+  groups are right: reflectors are bright in `txH/rxH` and `txV/rxV`.
+
 ## Not confirmed
 
 - `pulseHasValidSamples` other than true, and `isReceiveOnly` other than false, in a file not
   written here. For `pulseHasValidSamples`, booleans and 8-bit integers are accepted.
 - `_FillValue` on the samples. I `share/nisar/examples/alos_to_nisar_l0b.py` writes
   one; the reader ignores it. `l0b_info` shows it.
-- Dual-band and quad-polarised products; none was available.
 - S-band products beyond the group name.
 
 Diagnostic mode 2 (a third dimension for the receivers) is refused.

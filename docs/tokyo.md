@@ -234,7 +234,7 @@ not known. It excludes errors of 10 m, not of 3 m; it would not have found the e
 Tanegashima it is -18.2 ± 0.3 m, and at Tokyo B/HH is within 0.3 m of the official browse image, as A is.
 It comes with the delays in `EXT_CAL`. Which band is right cannot be told from this scene, and **the bands
 must not be combined without aligning them**. Corner reflectors at Rosamond, on another pass, show B to
-be the one that is far off there ([reflectors.md](reflectors.md#band-b)).
+be the one that is far off there, and in Oklahoma, with the opposite sign ([reflectors.md](reflectors.md#band-b)).
 
 **The RSLC of this pass has the same offset**, measured between its own images:
 

@@ -1,8 +1,12 @@
-# Absolute accuracy: corner reflectors at Rosamond
+# Absolute accuracy: corner reflectors at Rosamond and in Oklahoma
 
 The first comparison of the processor with something that is known independently: surveyed
 corner reflectors on the dry lake at Rosamond, California. Everything else in these
-documents compares with the official product or with ourselves.
+documents compares with the official product or with ourselves. A second site, on an ascending pass in
+another mode and with NISAR's own files for orbit and ionosphere, is under [Second site: Oklahoma](#second-site-oklahoma),
+which also compares the two. In short, in range and along the track, after correction of ionosphere and tide:
+Rosamond -0.12 and -0.21 m, Oklahoma +0.02 and +0.26 m in band A; band B is off by +3.9 and by -3.2 m in range.
+Up to there, everything is about Rosamond.
 
 Product: `NISAR_L0_PR_RRSD_039_013_D_238S_20261224T023847_20261224T024155_P05036_F_J_001.h5`,
 descending, left-looking, 24 December 2026, 357867 pulses. Band A has 40 MHz at 1239 MHz, band B
@@ -217,7 +221,7 @@ The remainder is well within the uncertainty: there is no evidence for an error 
 smaller than some 0.5 m can be excluded. NISAR determined its delay on reflectors in Oklahoma with the
 ionosphere removed and the same static troposphere, so 0.3 m of tide and troposphere may in part be absorbed in it.
 
-`errors.png` (see "Files") shows the budget of the earlier version.
+`errors.png` (see "Files of Rosamond") shows the budget of the earlier version.
 
 ### Band B
 
@@ -239,7 +243,228 @@ the other; whether that has to do with it was not found out. Nothing was changed
   requirement and does not show that it is met. Along the track, 0.18 m is within it, as long as the
   unknown part of the ionosphere is left aside.
 
-## Files
+## Second site: Oklahoma
+
+Product: `NISAR_L0_PR_RRSD_034_062_A_201S_20261028T114511_20261028T114624_P05036_F_J_001.h5`, **ascending**,
+left-looking, 28 October 2026, 11:45 UTC (before dawn), 73 s. It is the first **quad-pol** product read: pulses
+in H and V alternate, 1543 of each per second, at a constant interval. Band A has 20 MHz and 20 µs pulses, band B 5 MHz and
+5 µs, sent with H only. The files are better than at Rosamond: precise orbit (`POE`) and pointing (`PRP`),
+and NISAR's `TEC` file for the time. The method is the same.
+
+**Only 4 of the 17 reflectors face an ascending pass**: N01K, N04K, N13K and N15K (2.8 m, 35.1 to 35.7 dB m²
+expected, 10° to 13° off their axis). All 4 were found and measured, none rejected. 11 are recorded but
+face west, 74° to 84° off; N08K and N09K are outside the swath. The last surveys before the pass count
+(9 May 2025, 12 December 2025, 16 April 2026), from version 008 of the file; with versions 005 to 007 the means move by 7 mm at most.
+**They are two groups**, N13K and N15K in the south, N01K and N04K 26 s later, so four numbers are not four independent ones.
+
+### Result
+
+Measured minus predicted, m, mean ± standard deviation of the 4:
+
+| | along track | slant range |
+|---|---|---|
+| A/HH, as delivered | +0.125 ± 0.116 | +1.194 ± 0.080 |
+| **A/HH, NISAR's TEC file and tide** (what NISAR's geocoding corrects, and the tide) | **+0.261 ± 0.225** | **+0.019 ± 0.071** |
+| ... without the shift along the track | +0.084 ± 0.116 | +0.019 ± 0.071 |
+| A/HH, CODE's rapid map x 0.71 and tide (method of Rosamond) | +0.160 ± 0.111 | -0.993 ± 0.071 |
+| ... CODE's rapid map x 0.35 and tide | +0.131 ± 0.114 | +0.101 ± 0.075 |
+| A/VV, as delivered | +0.152 ± 0.097 | +1.196 ± 0.045 |
+| A/VV, TEC file and tide | +0.289 ± 0.209 | +0.022 ± 0.036 |
+| B/HH, as delivered | +0.037 ± 0.103 | **-2.104 ± 0.193** |
+| B/HH, TEC file and tide | +0.159 ± 0.195 | **-3.166 ± 0.209** |
+| B/HH, CODE x 0.71 and tide | +0.068 ± 0.098 | -4.078 ± 0.210 |
+
+A/HV, A/VH and B/HV show none of the 4 (below 15 dB over the clutter).
+
+**The zero in range is partly circular.** `EXT_CAL_05` has -53.240 m for 20 MHz. According to its notes, that is the
+average of *ionosphere-corrected* offsets of RSLCs "over the Oklahoma corner reflectors", from 20 November 2025
+to 17 February 2026: these very reflectors, eight to eleven months before, with the static troposphere, as RSLCs have. Tide and the
+rest of the troposphere are not mentioned. So +0.02 m shows that the processor, the orbit and the TEC file reproduce
+NISAR's calibration on a later day and in this mode. It does not show that the delay is right in
+absolute terms: an error of NISAR's electron content that is always the same is in the delay, too, and cancels.
+
+Each reflector, A/HH, TEC file and tide (m, dB, dB m²; ± is what clutter explains):
+
+| | along | ± | range | ± | SCR | width along | width range | PSLR along | PSLR range | ISLR along | ISLR range | RCS | theory |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| N15K | +0.017 | 0.043 | -0.009 | 0.060 | 33.7 | 5.18 | 7.36 | -17.8 | -16.5 | -13.7 | -13.3 | 36.3 | 35.7 |
+| N13K | +0.124 | 0.025 | -0.063 | 0.035 | 38.5 | 5.17 | 7.36 | -17.1 | -16.6 | -14.3 | -13.9 | 36.0 | 35.6 |
+| N01K | +0.478 | 0.040 | +0.102 | 0.056 | 34.4 | 5.23 | 7.38 | -13.9 | -16.7 | -10.8 | -13.8 | 36.6 | 35.6 |
+| N04K | +0.426 | 0.050 | +0.047 | 0.070 | 32.5 | 5.18 | 7.23 | -16.7 | -15.1 | -13.6 | -12.0 | 35.7 | 35.1 |
+
+| Mean of 4 | A/HH | A/VV | expected | B/HH | expected |
+|---|---|---|---|---|---|
+| -3 dB width along, range, m | 5.19, 7.33 | 5.22, 7.34 | 5.1, 7.15 | 5.19, 28.97 | 5.1, 28.35 |
+| PSLR along, range, dB | -16.4, -16.2 | -17.2, -16.2 | range: -16.8 | -16.0, -13.7 | range: -16.6 |
+| ISLR along, range, dB | -13.1, -13.2 | -13.9, -13.1 | | -11.6, -10.3 | |
+| Cross-section over theory, dB | +0.64 ± 0.27 | +0.70 ± 0.20 | 0 | +0.46 ± 0.22 | 0 |
+
+Vulkan gives the same to 1 mm.
+
+### Electron content
+
+| At the pass, TECU | |
+|---|---|
+| NISAR's file: total, above the satellite, below | 4.8, 1.8, **3.0** (its own errors: 1.0 to 2.3 and 3.2 to 3.7) |
+| Share below, 1 - top / total | 0.63 |
+| CODE, ESA, EMR (Canada), IGS and JPL maps | 8.7, 9.0, 8.3, 10.1, 10.4 (JPL's contains 2 TECU of offset) |
+| UPC, rapid | 7.0 |
+| 1 - top / CODE, the definition that gave 0.71 | 0.80 |
+| Below / CODE | **0.35** |
+
+Again NISAR's total is some 4 TECU below the maps. With the maps and 0.71 the range would be 1.0 m too short here (-0.66 to
+-1.47 m with other centres' maps). This does not decide which electron content is right, as the delay was fitted with NISAR's.
+It does show **how to use the delays: with NISAR's TEC files**, or a share that matches them. At Rosamond a share of
+0.35 to 0.45 instead of 0.71 leaves +0.7 to +0.5 m in range before the troposphere, not -0.12 m. The near zero there was partly luck.
+
+### Trends across the array
+
+A/HH, slopes with standard errors from the scatter; `p` is for a two-sided t test with 2 degrees of freedom:
+
+| over | range, TEC and tide | along, as delivered | along, TEC and tide |
+|---|---|---|---|
+| slant range, 966 to 1008 km | +2.1 ± 2.4 mm/km (p = 0.5) | +5.1 ± 3.0 mm/km (0.2) | +10.9 ± 4.8 mm/km (0.15) |
+| incidence, 41.3° to 44.5° | +0.027 ± 0.032 m/° (0.5) | +0.068 ± 0.039 m/° (0.2) | +0.145 ± 0.063 m/° (0.15) |
+| time, 26.6 s | +4.3 ± 2.0 mm/s (0.2) | +8.0 ± 1.7 mm/s (0.04) | +16.2 ± 1.4 mm/s (0.01) |
+| height, 256 to 480 m | +0.51 ± 0.21 mm/m (0.13) | +0.92 ± 0.19 mm/m (0.04) | +1.85 ± 0.17 mm/m (0.01) |
+
+- **Range: no significant trend.** Over the 42 km there are, only a slope of more than some 0.013 m per km is excluded (95 %), 2 m over the
+  whole swath of 163 km, so this is a weak test of geometry and mapping.
+- **Along the track the northern pair is 0.19 m further on than the southern one**, 4 times what clutter explains, in HH and in VV alike.
+  Slant range, time and height go together in the two groups (correlations 0.86 to 1.00), so its cause cannot be told from them:
+  a velocity or time scale wrong by 1 ppm, or simply a change of the ionospheric gradient by 0.07 TECU per 10 s.
+- **NISAR's TEC file makes this worse**: its shifts, -0.04 and -0.26 m, double the scatter, in HH and in VV. A shift of the opposite sign
+  would reduce the scatter to 0.04 m. But the sign follows from the physics, is that of isce3 and is tested end to end
+  ([ionosphere.md](ionosphere.md#model)), and two groups are one degree of freedom. The gradients in the file, steps of 0.1 TECU,
+  are of the size of its rounding. **The shift along the track from these files is not verified, and here it did not help.**
+
+### Orbit and pointing
+
+| A/HH, TEC file and tide | along | range |
+|---|---|---|
+| `POE`, `PRP` | +0.261 ± 0.225 | +0.019 ± 0.071 |
+| `POE`, attitude of the L0B | +0.260 ± 0.208 | +0.019 ± 0.068 |
+| Orbit of the L0B (forecast), `PRP` | -3.379 ± 0.228 | **+8.278 ± 0.112** |
+| Both of the L0B | -3.381 ± 0.210 | +8.277 ± 0.121 |
+
+The forecast orbit is 4.0 m behind and 10.9 m below the precise one, and the image errs by just that. Pointing does not matter for positions.
+No `MOE` file for this day was at hand, so precise against medium was not compared.
+
+### Error budget
+
+| m, A/HH | range | along | from |
+|---|---|---|---|
+| Measured minus predicted | +1.19 ± 0.04 | +0.13 ± 0.06 | standard error of the mean of 4 |
+| Ionosphere | +1.15; ± 1.4 by the file's own errors, up to 2.6 with maps | -0.18 with the file, -0.09 with CODE | |
+| Tide of the solid Earth | +0.03 ± 0.01 | +0.02 ± 0.01 | computed |
+| **After documented corrections** | **+0.02** | **+0.26, or +0.08 without the shift** | |
+| Troposphere beyond the static model | +0.29 ± 0.05 | 0 | pressure at airports, radiosonde of Norman at 12 UTC, 26.6 mm of water vapour: 0.08 m dry, 0.21 m wet |
+| Orbit, survey, drift since the survey | ± 0.03 each | ± 0.03 each | drift is in the prediction |
+| Clutter | ± 0.03 | ± 0.02 | on the mean |
+| **Left** | **-0.27** | | |
+
+The delay was fitted without the wet troposphere, in winter. Part of its average is in the delay, so the -0.27 m
+are at least in part the difference between a humid October morning and dry winter days, not an error.
+
+### Side by side
+
+| | Rosamond | Oklahoma |
+|---|---|---|
+| Pass, band A | descending, 40 MHz, dual-pol | ascending, 20 MHz, quad-pol |
+| Orbit, ionosphere | medium, forecast map x 0.71 | precise, NISAR's TEC file |
+| Reflectors | 13 in 3.4 km and 0.4 s | 4 in 42 km and 26.6 s |
+| Range, as delivered | +1.668 ± 0.027 | +1.194 ± 0.080 |
+| Range, ionosphere and tide | -0.120 ± 0.026 | +0.019 ± 0.071 |
+| ... and troposphere | -0.28 | -0.27 |
+| Along, as delivered | -0.172 ± 0.061 | +0.125 ± 0.116 |
+| Along, ionosphere and tide | -0.209 ± 0.061 | +0.261 ± 0.225 |
+| Halves of the beam, second minus first, along | +0.24 m | +0.10 m |
+| B/HH, ionosphere and tide, range | **+3.91 ± 0.45** | **-3.17 ± 0.21** |
+
+(The difference between the halves scatters by up to 0.17 m between the reflectors at Oklahoma, so it is not significant there.)
+
+- **Range.** With NISAR's own files the 20 MHz images reproduce NISAR's calibration to a few cm. In absolute terms the accuracy is limited
+  by the electron content, on whose level NISAR's file and the maps differ by 0.7 to 1.5 m of delay here.
+- **Along the track.** The offset of Rosamond is **not reproduced**: it has the opposite sign. A wrong time tag,
+  say of the start instead of the centre of the pulse (10 µs or 0.07 m at 20 MHz, 16 µs or 0.11 m at 40 MHz), would shift both the same way; what the
+  two have in common is -0.02 m as delivered. So **there is no evidence for a systematic error of the time**, and one of much more than
+  0.2 m or 30 µs is unlikely, as far as the unknown gradients of the ionosphere allow to say. A shift of half a pulse is too small to be confirmed or excluded by this. Neither the specification
+  ("UTC transmit time tag") nor isce3 says which part of the pulse is meant.
+- An error of the surveys or of the frame towards north would change its sign between ascending and descending passes,
+  and 0.15 m would do. So would the ionosphere. Two passes over two sites cannot separate them.
+
+### Band B against A at four sites
+
+**A is right and B is wrong, at both sites, but with different signs.** With the same delay of -19.65 m from `EXT_CAL_05`:
+
+| | A, bandwidth and pulse | B, pulse | B minus A in range | delay that would put B on A |
+|---|---|---|---|---|
+| Oklahoma, reflectors | 20 MHz, 20.0 µs | 5.0 µs | **-3.18 ± 0.13 m** | -16.5 m |
+| Rosamond, reflectors | 40 MHz, 32.7 µs | 4.4 µs | +4.0 ± 0.1 m | -23.6 m |
+| Tokyo, RSLC and own images | 40 MHz, 32.7 µs | 4.4 µs | +7.2 m, +8.9 m at far range | -26.9 m |
+| Tanegashima, RSLC | 20 MHz, 20.6 µs | 4.4 µs | +18.2 m | -37.9 m |
+
+In Oklahoma, patches of plain ground show it without any reflector (amplitudes of A and B correlated; ± from the scatter of the chips):
+
+| B minus A, m | |
+|---|---|
+| 900, 945, 985, 1030 km, 11:45:38.5 | -3.2 ± 0.3, -3.3 ± 0.3, -3.1 ± 0.3, -3.0 ± 0.5 |
+| 985 km, 11:45:18.5, 28.5, 48.5 | -3.6 ± 0.4, -3.3 ± 0.2, -3.1 ± 0.4 |
+| 985 km, 11:45:58.5, 78.5 | -1.9 ± 0.4, -1.6 ± 1.2 (few chips; 68.5 s had too few) |
+
+It is constant over 130 km of range, unlike at Tokyo, and over the first 30 s, in which the receive window
+moves three times. The value at 58.5 s is 3 standard errors off. Whether the offset changes there was not settled.
+
+
+- **It is no constant per mode**: Rosamond and Tokyo have the same mode and differ by 3.2 m. The delays needed
+  span 21 m, less than one sample of B (24.98 m). A delay for each mode cannot repair this, so **none is proposed, and none was applied**;
+  the last column holds for these passes only. `EXT_CAL_01` had -37.7 m, `EXT_CAL_05` has -19.65 m, a similar change.
+- **No documented origin was found.** `INT_CAL` has no delays; the `waveform` file has pulse lengths and frequencies, `param-prime`
+  trigger and converter delays common to both bands; the specification of the L0B does not mention the delay of its filters; isce3 only
+  remarks that the ranges in the product are assumed to have been corrected for them. NISAR's list of known issues says that
+  band B needs better *radiometric* calibration, and nothing of its range.
+- **Two leads**, not established:
+  1. isce3 counts the delay from the first sample of the replica. Its centre is then not half a pulse later, unless the pulse
+     is a whole number of samples long. For 4.4 µs at 6 MHz that puts B 5.0 m too far, for 5.0 µs at 6 MHz not at all. (In A it is
+     +1.25 m for 20.6 µs at 24 MHz, 0 for 20.0 µs and -0.6 m for 32.7 µs at 48 MHz. If the delay of
+     -53.24 m comes from one of the two 20 MHz modes, the other is off by 1.25 m in the official RSLC as well.)
+  2. In all four products `slantRange` of B starts at the smallest delay of the receive window (`RD + WD`) plus a constant, to
+     5 cycles of 240 MHz, though a sample of B is 40 cycles. If the samples in truth lie on a fixed grid of 40 cycles, the
+     start is wrong by the remainder, which differs from pass to pass but not within one. With lead 1, and up to a whole
+     sample, this gives +11.2 m for Tokyo and +8.1 m for Rosamond relative to Oklahoma (10.4 and 7.2 m were seen), but some
+     17 m for Tanegashima, where 21.4 m were seen. `bgrid.py` prints the numbers.
+
+  To settle it takes more passes in one mode, or a word from the project.
+
+### Against NISAR's numbers
+
+From the slides cited [above](#against-nisars-own-numbers), for reflectors in Oklahoma: RSLC, 40 MHz HH, about 0.2 m in range on average after correction of
+the ionosphere. GSLC, median and median deviation, in m, east (X) and north (Y):
+
+| | X | Y | along the track, from both |
+|---|---|---|---|
+| Ascending, without TEC | -3.22, 0.53 | -1.31, 0.23 | -0.6 |
+| ... TEC below the satellite | -0.56, 0.74 | -0.37, 0.47 | -0.25 |
+| ... total TEC | +0.22, 0.57 | +0.10, 0.31 | +0.05 |
+| Descending, without TEC | +8.19, 2.12 | -2.45, 0.80 | +0.8 |
+| ... TEC below the satellite | +0.72, 0.63 | +0.14, 0.40 | -0.3 |
+| ... total TEC | -0.82, 0.59 | +0.85, 0.38 | -0.7 |
+
+The last column is ours, from the headings of 348.5° and 191.5° and assuming measured minus surveyed, which the
+signs of X without TEC suggest. It is within the scatter, and it is no more constant than ours. **NISAR publishes no
+number along the track** that we could find. The requirement of ±10 % of the resolution, some 0.75 m in range at 20 MHz and 0.5 m along
+the track, is met here with NISAR's TEC file, with the reservation about the circular calibration; without it, it is not met in range.
+
+### Repeating it
+
+`/data/out/oklahoma/oklahoma.sh NAME CHANNEL [options]`, for example `oklahoma.sh a_hh_tec_tide A/HH --tec FILE --tide on`. In `/data/out/oklahoma/`:
+`runs/` (tables; `off` and `tec_tide` for each channel, `cod71`, orbits, `breakdown`), `array_map.png`, `errors.png`, `trends.png`, `analysis/` (scripts and
+their output: `share`, `troposphere`, `trends`, `ab` for the bands, `bgrid`, `fig`), `ionex/`, `weather/`, `dem/`.
+
+Products in quad-pol need the measurements of the transmitters told apart, as the telemetry has a row for every pulse in either polarisation.
+Before, `--antenna-pattern` refused them. This is now done as in isce3 (`deinterleave` in `src/antenna.rs`). Results at Rosamond are the same, byte for byte.
+
+## Files of Rosamond
 
 In `/data/out/final/`, the six runs of the table under "Result", named `a_hh_` or `b_hh_` and `off_resampled`, `iono_gaps` or
 `iono_resampled`, with `reflectors.sh` that made them. Those with `off_resampled` and `iono_gaps` have `.csv` files identical to the earlier
@@ -257,13 +482,16 @@ below. In `/data/out/rosamond/`, those with a delay for each block, and the figu
 
 ## Not verified
 
-- **The ionosphere**, the largest term, was estimated from maps with a resolution of hundreds of kilometres, partly
-  forecasts, and an assumed share below the satellite. The sign of the Faraday rotation was not checked.
-- The range delay at 40 MHz to better than some 0.5 m, and whether it is the same on other passes.
+- **The electron content**, the largest term. NISAR's file and the global maps differ by a factor of almost 3 below the
+  satellite in Oklahoma, and the reflectors cannot decide, as NISAR's delay was fitted with such files. Rosamond with
+  NISAR's file, which was not published yet, would show whether the two sites agree. The sign of the Faraday rotation was not checked.
+- The range delay at 40 MHz to better than some 0.5 m, and that at 20 MHz independently of NISAR's reflectors.
+- **The shift along the track from NISAR's TEC files**: in Oklahoma it doubles the scatter.
+- Which part of the pulse its time refers to. The effect, 0.07 to 0.11 m, is less than what is uncertain.
 - Why band B is off, and by an amount that changes; the delay of B as such.
-- The cause of the 0.24 m between the halves of the beam.
-- Dependence on range, height or time in the scene: 13 reflectors in one row cannot show it.
-- The official RSLC of this pass was not at hand. NISAR's reflector-based numbers were taken from slides.
-- Ascending passes, the site in Oklahoma, 20 and 80 MHz, VV and VH, right-looking geometry.
+- The cause of the 0.24 m between the halves of the beam at Rosamond.
+- Dependence on range, height or time in the scene: 13 reflectors in one row and 4 in two groups cannot separate them.
+- The official RSLCs of these passes were not at hand. NISAR's reflector-based numbers were taken from slides.
+- 80 MHz, right-looking geometry, and the 11 reflectors in Oklahoma that face descending passes. VH only as "not visible".
 - Radiometry beyond consistency with NISAR's constants. Cross-polar radiometry not at all.
-- Orbit: only the medium-precision one was used. An error of some centimetres would be in the numbers.
+- Orbit: the medium-precision one at Rosamond, the precise one in Oklahoma, never both for one pass. An error of some centimetres would be in the numbers.
