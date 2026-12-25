@@ -11,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::arguments::{Arguments, Result, invalid, numbers};
 use nisar_bp::{
     analysis::{AxisResponse, ImageDifference},
     ancillary::{self, ExternalCalibration},
@@ -28,6 +29,7 @@ use nisar_bp::{
     },
     geolocation::{Attitude, ConstantHeight, LookSide, locate_zero_doppler},
     geometry::{SPEED_OF_LIGHT, Timing},
+    insar::{ANTENNA, Node, PassGeometry},
     ionosphere::{Ionex, Ionosphere, Profile as Content, Share, TecFile},
     l0b::{Channel, ChannelId, L0bFile},
     orbit::{Orbit, WGS84},
@@ -146,62 +148,6 @@ ionosphere options (delays during a pass; needs the feature hdf5):
   --orbit l0b|<xml>           as for focus
   --tec, --ionex, --tec-below as for focus; both sources can be given, to compare";
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
-
-/// Options as given, `--name value`.
-struct Arguments<'a>(Vec<(&'a str, &'a str)>);
-
-impl<'a> Arguments<'a> {
-    fn new(mut args: &[&'a str], known: &[&str], flags: &[&str]) -> Result<Self> {
-        let mut options: Vec<(&str, &str)> = Vec::new();
-        while let [name, rest @ ..] = args {
-            if options.iter().any(|(n, _)| n == name) {
-                return Err(format!("{name} is given twice").into());
-            }
-            if flags.contains(name) {
-                options.push((name, ""));
-                args = rest;
-                continue;
-            }
-            if !known.contains(name) {
-                return Err(format!("unknown option {name}").into());
-            }
-            let [value, rest @ ..] = rest else {
-                return Err(format!("{name} needs a value").into());
-            };
-            options.push((name, value));
-            args = rest;
-        }
-        Ok(Self(options))
-    }
-
-    fn get(&self, name: &str) -> Option<&'a str> {
-        self.0.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)
-    }
-
-    fn required(&self, name: &str) -> Result<&'a str> {
-        self.get(name)
-            .ok_or_else(|| format!("{name} is required").into())
-    }
-
-    fn parse<T: FromStr>(&self, name: &str) -> Result<Option<T>> {
-        let parse = |v: &str| v.parse().map_err(|_| invalid(name, v));
-        self.get(name).map(parse).transpose()
-    }
-
-    /// A finite number.
-    fn number(&self, name: &str) -> Result<Option<f64>> {
-        match self.parse::<f64>(name)? {
-            Some(v) if !v.is_finite() => Err(invalid(name, &v.to_string())),
-            v => Ok(v),
-        }
-    }
-}
-
-fn invalid(name: &str, value: &str) -> Box<dyn Error> {
-    format!("invalid value for {name}: {value}").into()
-}
-
 fn channel_id(text: &str) -> Option<ChannelId> {
     let mut letters = text.chars();
     let id = ChannelId {
@@ -219,12 +165,6 @@ fn window(name: &str) -> Option<RangeWindow> {
         "hann" => RangeWindow::RaisedCosine { alpha: 0.5 },
         _ => return None,
     })
-}
-
-fn numbers<const N: usize>(text: &str) -> Option<[f64; N]> {
-    let values: Option<Vec<f64>> = text.split(',').map(|v| v.parse().ok()).collect();
-    let values: [f64; N] = values?.try_into().ok()?;
-    values.iter().all(|v| v.is_finite()).then_some(values)
 }
 
 fn range(text: &str) -> Option<Range<usize>> {
@@ -995,10 +935,45 @@ fn focus_grid(args: &Arguments) -> Result<()> {
     }
     println!("fully focused: {summary}");
     description.set("fully_focused", summary);
+    if let Grid::Geographic(_) = grid {
+        describe_pass(
+            &mut description,
+            &focuser,
+            (&grid, &orbit, side, &terrain),
+            epoch,
+        )?;
+    }
 
     let (looks, flip) = quicklook_shape(&grid);
     writer.finish(&description, looks, flip)?;
     println!("wrote {}.*", output.display());
+    Ok(())
+}
+
+/// Adds what interferometry needs: the time, where the antenna was, and the bandwidth.
+fn describe_pass(
+    description: &mut Description,
+    focuser: &Focuser,
+    (grid, orbit, side, terrain): (&Grid, &Orbit, LookSide, &Terrain),
+    epoch: UtcTime,
+) -> Result<()> {
+    let (rows, columns) = grid.shape();
+    let mut nodes = Vec::new();
+    for (row, column) in PassGeometry::places(rows, columns) {
+        let one = (row..row + 1, column..column + 1);
+        let x = grid.pixels(one, orbit, side, terrain)?[0];
+        let (_, time) = focuser.beam_centre(x)?;
+        nodes.push(Node {
+            row,
+            column,
+            height: WGS84.to_geodetic(x).height,
+            state: orbit.state(time)?,
+        });
+    }
+    let nodes: [Node; 9] = nodes.try_into().expect("nine places");
+    description.set("range_bandwidth", focuser.bandwidth());
+    description.set("sensing_time", epoch.plus(nodes[4].state.time));
+    description.set(ANTENNA, PassGeometry { nodes }.to_text());
     Ok(())
 }
 

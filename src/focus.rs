@@ -527,6 +527,11 @@ impl<'a> Focuser<'a> {
         self.recorded
     }
 
+    /// Of the transmitted pulse, Hz.
+    pub fn bandwidth(&self) -> f64 {
+        self.channel.bandwidth()
+    }
+
     fn wavelength(&self) -> f64 {
         SPEED_OF_LIGHT / self.channel.centre_frequency()
     }

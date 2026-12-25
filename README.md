@@ -35,6 +35,8 @@ Back-projection processing for NISAR, written in Rust with Vulkan (ash).
   product. Why, and an option for band B: [docs/band-b.md](docs/band-b.md).
 - Corrects the delay in the ionosphere, on request, with NISAR's own TEC files as isce3 does, or
   with global maps: [docs/ionosphere.md](docs/ionosphere.md).
+- Interferograms of repeated passes, unwrapping, and time series of displacement (`interferogram`, `sbas`): verified by
+  simulation. The first real pair, over Tokyo, is coherent; no real time series was made yet: [docs/insar.md](docs/insar.md).
 - Impulse-response analysis: peak position, -3 dB width, PSLR and ISLR along
   both ground axes. `src/analysis.rs` defines them.
 
@@ -105,6 +107,16 @@ and range compressed first.
 The theoretical values assume an aperture no longer than the full one (the
 default). At 80 MHz and above, range migration lowers the along-track sidelobes
 slightly below the theoretical values.
+
+### Interferometry
+
+From images of `focus --box` on one grid; [docs/insar.md](docs/insar.md) has the signs and limits:
+
+```sh
+scripts/insar_tokyo.sh L0B.h5 ORBIT.xml POINTING.xml [TEC.json]    # one image for each date
+cargo run --release -- interferogram --first A --second B --output pair --unwrap
+cargo run --release -- sbas --list images.txt --output series --reference 35.668,139.812,150
+```
 
 ### Known simplifications
 

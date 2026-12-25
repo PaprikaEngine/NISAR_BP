@@ -1,7 +1,9 @@
 //! Command-line front end: list Vulkan devices, analyse a simulated target, or
 //! measure the speed of a back-projector.
 
+mod arguments;
 mod bench;
+mod insar_commands;
 #[cfg(feature = "hdf5")]
 mod real;
 
@@ -38,6 +40,8 @@ usage: nisar-bp [devices]
        nisar-bp focus --input <L0B file> --output <name> [options]
        nisar-bp compare --image <name> --rslc <RSLC file>
        nisar-bp ionosphere --input <L0B file> --tec <file> [options]
+       nisar-bp interferogram --first <name> --second <name> --output <name> [options]
+       nisar-bp sbas --images <name>,<name>,... --output <name> [options]
 
 common options of simulate and bench single:
   --trajectory line|orbit|earth-fixed
@@ -107,6 +111,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         ["simulate", options @ ..] => run_simulation(options),
         ["bench", "single", options @ ..] => run_benchmark(options),
         ["bench", options @ ..] => bench::run(options),
+        ["interferogram", options @ ..] => insar_commands::interferogram(options),
+        ["sbas", options @ ..] => insar_commands::sbas(options),
         #[cfg(feature = "hdf5")]
         ["focus", options @ ..] => real::focus(options),
         #[cfg(feature = "hdf5")]
@@ -124,7 +130,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             Err("this needs a build with --features hdf5".into())
         }
         ["help" | "--help" | "-h"] => {
-            println!("{USAGE}\n\n{}", bench::USAGE);
+            println!("{USAGE}\n\n{}\n\n{}", bench::USAGE, insar_commands::USAGE);
             #[cfg(feature = "hdf5")]
             println!("\n{}", real::USAGE);
             Ok(())

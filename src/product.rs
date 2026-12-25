@@ -54,6 +54,17 @@ impl Description {
             .ok_or_else(|| invalid(format!("no valid {key:?} in the description")))
     }
 
+    /// Reads a file of such lines.
+    pub fn read(path: &Path) -> io::Result<Self> {
+        let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+        Ok(Self::from_text(&fs::read_to_string(path).map_err(named)?))
+    }
+
+    /// Writes such a file.
+    pub fn write(&self, path: &Path) -> io::Result<()> {
+        fs::write(path, self.to_text())
+    }
+
     fn from_text(text: &str) -> Self {
         let entries = text.lines().filter_map(|line| line.split_once(" = "));
         Self(entries.map(|(k, v)| (k.into(), v.into())).collect())
@@ -81,7 +92,7 @@ fn invalid(reason: String) -> io::Error {
 }
 
 /// `name` with something appended, whatever dots it contains.
-fn file(name: &Path, extension: &str) -> PathBuf {
+pub fn file(name: &Path, extension: &str) -> PathBuf {
     let mut path = name.as_os_str().to_owned();
     path.push(extension);
     path.into()

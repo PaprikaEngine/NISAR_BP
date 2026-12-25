@@ -2439,3 +2439,115 @@ fn the_tide_is_added_to_the_prediction() {
         assert!((without[axis] - with[axis] - with[axis + 2]).abs() < 2e-3);
     }
 }
+
+/// The convention that interferometry rests on, from the raw echoes in two products on: whatever
+/// the orbit, a target at its pixel has the phase 0, with the delay of the static atmosphere, too;
+/// and one that moved between the passes has the phase of the difference of its ranges.
+#[test]
+fn two_passes_differ_by_the_motion_only() {
+    /// Displaced by some 300 m, mostly to the side.
+    fn second(time: f64) -> StateVector {
+        let s = state(time);
+        let across = s.velocity.cross(s.position).normalized();
+        let up = s.position.normalized();
+        StateVector {
+            position: s.position + across * 280.0 + up * 90.0,
+            // Of the first; `vector` finds the right one.
+            ..s
+        }
+    }
+    let params = RadarParams::default();
+    let ground = ground(state, params.look_angle);
+    let target = ground.point(TARGET.0, TARGET.1);
+    let up = WGS84.to_geodetic(target).up();
+    // State vectors with the velocity of the path.
+    let vector = |path: fn(f64) -> StateVector, time: f64| {
+        let h = 0.05;
+        let [a, b, c, d] = [-2.0, -1.0, 1.0, 2.0].map(|k| path(time + k * h).position);
+        StateVector {
+            velocity: ((b * -8.0 + a) + (c * 8.0 - d)) * (1.0 / (12.0 * h)),
+            ..path(time)
+        }
+    };
+    let focus = |path: fn(f64) -> StateVector, name: &str, moved: Vec3, troposphere: bool| {
+        let mut scene = scene_from(
+            path,
+            PULSES,
+            Chirp::new(params.range_bandwidth),
+            Encoding::Single,
+            Timing::LightTime,
+        );
+        let p = &mut scene.product;
+        p.orbit = (-3..=3)
+            .map(|i| vector(path, MIDDLE + 2.7 + 10.0 * f64::from(i)))
+            .collect();
+        let positions = p.times.iter().map(|&t| path(t).position).collect();
+        let trajectory = Trajectory::new(p.times.clone(), positions);
+        let config = RawSimConfig {
+            wavelength: p.raw.wavelength(),
+            chirp: p.chirp,
+            pattern: AzimuthPattern::Isotropic,
+        };
+        // A window around this target, as that of the scene is around another.
+        let axis = RangeAxis::covering(
+            trajectory.positions(),
+            &[target],
+            params.range_spacing(),
+            80,
+        );
+        let rate = SPEED_OF_LIGHT / (2.0 * params.range_spacing());
+        let window = ReceiveWindow::for_axis(&axis, &p.chirp.replica(rate));
+        let echo = [PointTarget::unit(target + moved)];
+        p.raw = simulate_raw_with(&trajectory, &echo, window, &config, Timing::LightTime);
+        p.valid = vec![vec![[0, window.len as u32]; PULSES]];
+        let file = write(p, name);
+        let file = L0bFile::open(file.as_ref()).unwrap();
+        let channel = file.channel(HV).unwrap();
+        let orbit = file.orbit(channel.epoch()).unwrap();
+        let settings = Settings {
+            azimuth_resolution: 9.0,
+            range_filter: RangeFilter::Kaiser(0.0),
+            troposphere,
+            ..Settings::nisar(Centroid::Doppler(0.0))
+        };
+        let focuser = Focuser::new(&channel, &orbit, settings).unwrap();
+        let value = focuser.focus(&Backend::Cpu, &[target]).unwrap().image[0];
+        let (_, time) = focuser.beam_centre(target).unwrap();
+        let position = orbit.state(time).unwrap().position;
+        (value, position, channel.centre_frequency())
+    };
+    let nothing = Vec3::ZERO;
+    let (a, from, frequency) = focus(state, "pass_1", nothing, false);
+    let (b, _, _) = focus(second, "pass_2", nothing, false);
+    println!("phases {:+.4} and {:+.4} rad", a.arg(), b.arg());
+    assert!(a.arg().abs() < 0.01 && b.arg().abs() < 0.01);
+
+    // 20 mm down in the second.
+    let sunk = up * -0.02;
+    let (c, to, _) = focus(second, "pass_3", sunk, false);
+    let per_metre = 4.0 * PI * frequency / SPEED_OF_LIGHT;
+    let towards = to.distance(target) - to.distance(target + sunk);
+    let phase = (a * c.conj()).arg();
+    println!(
+        "{:+.2} mm towards the radar: phase {phase:+.4} rad, {:+.4} expected; baseline {:.0} m",
+        1e3 * towards,
+        -per_metre * towards,
+        from.distance(to)
+    );
+    assert!(towards < -0.01 && from.distance(to) > 200.0);
+    assert!((phase + per_metre * towards).abs() < 0.01);
+
+    // Echoes without an atmosphere, focused as if there were one: its delay is in the phase of
+    // both, up to the difference of the angles of incidence.
+    let (d, _, _) = focus(state, "pass_4", nothing, true);
+    let (e, _, _) = focus(second, "pass_5", nothing, true);
+    let delay = [from, to].map(|p| nisar_bp::geolocation::dry_troposphere(p, target));
+    let phase = (d * e.conj()).arg();
+    let expected = per_metre * (delay[0] - delay[1]);
+    println!(
+        "static delays of {:.4} and {:.4} m: phase {phase:+.4} rad, {expected:+.4} expected",
+        delay[0], delay[1]
+    );
+    assert!(delay[0] > 2.0);
+    assert!((phase - expected).abs() < 0.01);
+}
