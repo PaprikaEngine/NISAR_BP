@@ -20,8 +20,11 @@ Back-projection processing for NISAR, written in Rust with Vulkan (ash).
   complex image agrees with the official RSLC product to 0.02 m, 0.01 rad and 0.2 dB, with
   a coherence of 0.98 over the sea and 0.99 over land: [docs/real-data.md](docs/real-data.md).
   So does a second one, of Tokyo at 40 MHz, with 0.98 over the city: [docs/tokyo.md](docs/tokyo.md).
-- Measures the position error of surveyed corner reflectors. No product with any was
-  available yet.
+- Predicts which surveyed corner reflectors an L0B product has, focuses a patch around each, and measures
+  its position, response and cross-section. On 13 at Rosamond, California, at 40 MHz the images are 0.18 m
+  off along the track and 1.67 m in slant range, of which the ionosphere explains about 2 m
+  (uncertain by 0.5 m). The 5 MHz band is off by 5.5 m, partly unexplained:
+  [docs/reflectors.md](docs/reflectors.md).
 - Impulse-response analysis: peak position, -3 dB width, PSLR and ISLR along
   both ground axes. `src/analysis.rs` defines them.
 
@@ -57,6 +60,9 @@ cargo run --release --features hdf5 -- focus --input L0B.h5 --orbit MOE.xml \
 cargo run --release --features hdf5 -- compare --image patch --rslc RSLC.h5
 cargo run --release --features hdf5 -- reflectors --image patch --rslc RSLC.h5 \
     --csv CORNER_REFLECTORS.csv                         # position errors
+cargo run --release --features hdf5 -- reflectors --input L0B.h5 --channel A/HH \
+    --csv CORNER_REFLECTORS.csv --orbit MOE.xml --attitude NRP.xml \
+    --ext-cal EXT_CAL.yaml --output table               # the same from the echoes
 ```
 
 `--radar-box <UTC>,<slant range>,<lines>,<samples>` is a radar grid without an RSLC, and

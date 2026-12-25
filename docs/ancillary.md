@@ -71,7 +71,10 @@ identical to what the RSLC contains (0.0 m, 2e-16 in the quaternions):
 ## Corner reflectors
 
 `nisar-bp reflectors --csv FILE (--rslc RSLC.h5 | --image NAME) [--orbit FILE.xml]` looks
-for them in an image on a radar grid. **None is in the acquisition studied here**: the
+for them in an image on a radar grid. `nisar-bp reflectors --csv FILE --input L0B.h5` needs no
+image: it predicts which can be seen and focuses a patch around each. What came of it
+at Rosamond is in [reflectors.md](reflectors.md). `azimuth` is the heading of the front edge of the
+base, and a reflector looks 90° to the right of it. **None is in the acquisition of Tanegashima**: the
 nearest, in Alaska, is 6172 km away. The sites in version 008, by position:
 
 | Site | Latitude | Longitude | Reflectors |

@@ -404,11 +404,12 @@ Explained since, in [tokyo.md](tokyo.md#why-the-coherence-is-098-and-not-1):
 
 Not verified:
 
-- **Absolute position and radiometry**, and point responses on corner reflectors. All
-  calibration values are taken over from NISAR.
+- **Absolute position and radiometry** of this scene. All calibration values are taken over
+  from NISAR. [reflectors.md](reflectors.md) has corner reflectors in another one.
 - VV and VH, which this acquisition does not have.
-- Changes of the pulse mode within an aperture; right-looking or descending passes; a bandwidth of
-  80 MHz. [tokyo.md](tokyo.md) covers 40 MHz and moves of the receive window.
+- Changes of the pulse mode within an aperture; right-looking passes; a bandwidth of 80 MHz.
+  [tokyo.md](tokyo.md) covers 40 MHz and moves of the receive window, [reflectors.md](reflectors.md)
+  a descending pass.
 - Terrain of high relief. The island is low; one patch at Mount Fuji is in [tokyo.md](tokyo.md).
 
 Missing for a full product:

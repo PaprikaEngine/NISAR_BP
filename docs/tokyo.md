@@ -227,8 +227,9 @@ not known. It excludes errors of 10 m, not of 3 m; it would not have found the e
 **A against B.** Targets are 7.3 m nearer in A than in B (40 points: -7.3 m; 62 patches:
 -7.2 ± 0.2 m). Along track it is -0.06 ± 0.06 m. This is in the official products too: in the RSLC of
 Tanegashima it is -18.2 ± 0.3 m, and at Tokyo B/HH is within 0.3 m of the official browse image, as A is.
-It comes with the delays in `EXT_CAL`. Which band is right is not known, and **the bands must not
-be combined without aligning them**.
+It comes with the delays in `EXT_CAL`. Which band is right cannot be told from this scene, and **the bands
+must not be combined without aligning them**. Corner reflectors at Rosamond, on another pass, show B to
+be the one that is far off there ([reflectors.md](reflectors.md#band-b)).
 
 **The RSLC of this pass has the same offset**, measured between its own images:
 
@@ -455,7 +456,9 @@ In `/data/out/tokyo_rslc/`: `city_rslc_ours.png`, `blobs_predicted_observed.png`
 
 Unexplained:
 
-- The 99 ns by which the offset between A and B changes from mode to mode, and which band is right.
+- The 99 ns by which the offset between A and B changes from mode to mode, and which band is right
+  here. At Rosamond, which has corner reflectors, B is the one that is far off, by 5.5 m in slant
+  range against 1.7 m for A, and A and B differ by 3.8 m instead of 7.3 m: [reflectors.md](reflectors.md).
 - The offset between HH and HV along track. It is in the RSLC as well.
 - The cause of the difference between the halves of the beam, as above.
 - 0.05 to 0.1 dB of the power of point targets, of 0.12 to 0.2 dB.
@@ -469,9 +472,10 @@ Known and not done:
 
 Not verified:
 
-- Absolute position to better than some metres, and radiometry. No corner reflectors are in the scene,
-  and agreement with the RSLC shows only that both use the same calibration.
-- That -57.125 m is *right* at 40 MHz. It is what the product uses.
+- Absolute position to better than some metres, and radiometry, in this scene. No corner reflectors are
+  in it, and agreement with the RSLC shows only that both use the same calibration.
+- That -57.125 m is *right* at 40 MHz. It is what the product uses. Reflectors on another pass, at
+  Rosamond, agree with it to some 0.6 m ([reflectors.md](reflectors.md)).
 - That the difference of terrain models does not matter in mountains: one patch, at Mount Fuji, was compared.
 - Only small parts of the file were focused, not all 76 s.
 - A real GPU.
